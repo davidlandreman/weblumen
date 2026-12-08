@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WebLumen — 3D Radiance Cascades & Hybrid GI for Three.js WebGPU</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%2338bdf8'/></svg>"
+    />
+  </head>
+  <body>
+    <canvas id="viewport"></canvas>
+
+    <aside id="hud" class="hud">
+      <header class="hud-header">
+        <div>
+          <div class="hud-eyebrow">THREE.JS WEBGPU · TSL</div>
+          <h1 class="hud-title">WebLumen</h1>
+          <p class="hud-sub">3D Radiance Cascades · Tiled Direct · Hybrid Reflections</p>
+        </div>
+        <span id="backend-badge" class="badge">Initializing…</span>
+      </header>
+
+      <section class="stats-grid" id="stats-grid">
+        <div class="stat"><span class="stat-label">FPS</span><span id="stat-fps" class="stat-val">--</span></div>
+        <div class="stat"><span class="stat-label">RC3D Rays</span><span id="stat-rays" class="stat-val">--</span></div>
+        <div class="stat"><span class="stat-label">Voxels</span><span id="stat-voxels" class="stat-val">--</span></div>
+        <div class="stat"><span class="stat-label">Lights / Tiles</span><span id="stat-lights" class="stat-val">--</span></div>
+      </section>
+
+      <section class="control-group">
+        <div class="group-label">
+          <span>Time of Day</span>
+          <span id="hour-readout" class="mono">10:30</span>
+        </div>
+        <div class="btn-row" id="time-presets">
+          <button data-hour="11.0" class="active">Midday</button>
+          <button data-hour="17.85">Sunset</button>
+          <button data-hour="21.5">Neon Night</button>
+          <button id="time-play-btn" type="button" title="Loop full 24h cycle every 6s">▶ 6s</button>
+        </div>
+        <input id="hour-slider" type="range" min="0" max="24" step="0.05" value="11.0" />
+      </section>
+
+      <section class="control-group">
+        <div class="group-label"><span>Lighting Pipeline</span></div>
+        <div class="btn-row" id="render-modes">
+          <button data-mode="hybrid" class="active">Hybrid</button>
+          <button data-mode="world-only">RC3D</button>
+          <button data-mode="screen-only">Screen</button>
+          <button data-mode="off">Off</button>
+        </div>
+      </section>
+
+      <section class="control-group">
+        <div class="group-label"><span>Lumen Inspector</span></div>
+        <div class="btn-grid" id="viz-modes">
+          <button data-viz="final" class="active">Final</button>
+          <button data-viz="direct">Direct</button>
+          <button data-viz="rc-indirect">RC3D GI</button>
+          <button data-viz="ss-near">SS Near</button>
+          <button data-viz="reflections">Reflect</button>
+          <button data-viz="tiled-lights">Tiled</button>
+          <button data-viz="sdf-voxels">SDF Vox</button>
+          <button data-viz="sky-occlusion">Sky Occ</button>
+          <button data-viz="velocity">Velocity</button>
+        </div>
+      </section>
+
+      <section class="control-group">
+        <div class="group-label"><span>Camera Views</span></div>
+        <div class="btn-grid" id="camera-presets">
+          <button data-cam="hero" class="active">Courtyard</button>
+          <button data-cam="arcade">Arcade GI</button>
+          <button data-cam="neon">Neon Ave</button>
+          <button data-cam="water">Reflections</button>
+          <button data-cam="aerial">Aerial</button>
+          <button data-cam="car">Headlights</button>
+        </div>
+      </section>
+
+      <section class="control-group">
+        <div class="group-label"><span>Quality &amp; Tuning</span></div>
+        <div class="btn-row" id="quality-presets">
+          <button data-quality="low">Low</button>
+          <button data-quality="medium" class="active">Med</button>
+          <button data-quality="high">High</button>
+          <button data-quality="adaptive-fps">Auto</button>
+        </div>
+        <label class="slider-row">
+          <span>GI Bounce</span>
+          <input id="gi-slider" type="range" min="0" max="2.5" step="0.05" value="1.15" />
+          <span id="gi-val" class="mono">1.15</span>
+        </label>
+        <label class="slider-row">
+          <span>Multi-Bounce</span>
+          <input id="bounce-slider" type="range" min="0" max="0.85" step="0.05" value="0.60" />
+          <span id="bounce-val" class="mono">0.60</span>
+        </label>
+        <label class="slider-row">
+          <span>Reflections</span>
+          <input id="refl-slider" type="range" min="0" max="2.0" step="0.05" value="1.05" />
+          <span id="refl-val" class="mono">1.05</span>
+        </label>
+        <label class="slider-row">
+          <span>Direct Lights</span>
+          <input id="direct-slider" type="range" min="0" max="2.5" step="0.05" value="1.10" />
+          <span id="direct-val" class="mono">1.10</span>
+        </label>
+      </section>
+    </aside>
+
+    <script type="module" src="/src/demo/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,38 @@
+{
+  "name": "weblumen",
+  "version": "0.1.0",
+  "description": "Lumen-style real-time global illumination, 3D Radiance Cascades, tiled many-light direct lighting, and hybrid reflections for Three.js WebGPU",
+  "type": "module",
+  "files": [
+    "dist/lib",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/lib/index.d.ts",
+      "import": "./dist/lib/weblumen.js"
+    }
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json",
+    "prepare": "npm run build:lib",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify:browser": "tsx scripts/verify-browser.ts"
+  },
+  "peerDependencies": {
+    "three": ">=0.180.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/three": "^0.187.0",
+    "playwright-core": "^1.52.0",
+    "three": "^0.187.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.0"
+  }
+}

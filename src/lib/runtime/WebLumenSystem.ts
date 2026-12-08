@@ -1,0 +1,495 @@
+import * as THREE from 'three';
+import { RenderPipeline, StorageBufferAttribute } from 'three/webgpu';
+import type { WebGPURenderer } from 'three/webgpu';
+import {
+  RC3D_CASCADE_COUNT,
+  VOXEL_DIM_X,
+  VOXEL_DIM_Y,
+  VOXEL_DIM_Z,
+  VOXEL_TOTAL_COUNT,
+  type LumenLight,
+  type LumenPrewarmProgress,
+  type LumenProxy,
+  type LumenQualityPreset,
+  type LumenRenderMode,
+  type LumenStats,
+  type LumenSunSkyState,
+  type LumenVizMode,
+  type WebLumenOptions,
+  type WebniteProxyProviderLike,
+} from '../types.js';
+import { RC3D_C0_PROBE_COUNT, RC3D_TOTAL_RAYS } from '../math/octahedral.js';
+import { DynamicSkyUniforms, sampleTimeOfDaySky } from '../sky/DynamicSky.js';
+import { ProxyRegistry } from '../scene/ProxyRegistry.js';
+import { LightRegistry } from '../scene/LightRegistry.js';
+import { WorldVoxelSDFPipeline } from '../gpu/WorldVoxelSDFPipeline.js';
+import { RadianceCascadePipeline } from '../gpu/RadianceCascadePipeline.js';
+import { TiledLightPipeline } from '../gpu/TiledLightPipeline.js';
+import {
+  LUMEN_RENDER_MODE_TO_INT,
+  LUMEN_VIZ_MODE_TO_INT,
+  buildHybridCompositeGraph,
+  type HybridCompositeHandle,
+} from '../gpu/HybridCompositeGraph.js';
+import { WebLumenBudgetController } from './WebLumenBudgetController.js';
+
+/**
+ * High-level Three.js WebGPU Lumen-style Global Illumination, Reflections & Many-Light
+ * Rendering System (`WebLumenSystem`).
+ *
+ * Combines:
+ *  1. World-space 3D Proxy Voxelizer + Exact 3-Axis 3D Euclidean Distance Field (SDF)
+ *  2. 4-Cascade 3D Radiance Cascades (RC3D) with Multi-Bounce Feedback + Dynamic Sky
+ *  3. 16x16 Screen-Tile Analytic Many-Light Direct Pass (point/spot/tube/rect + SDF Soft Shadows)
+ *  4. Hybrid `PostProcessing` MRT Composite (Near-Field Screen-Space AO/GI + RC3D Diffuse +
+ *     SSR->World-SDF->Sky Glossy Reflections + Bloom + Lumen Inspector Debug Modes)
+ *
+ * Operates at the `THREE.Scene` + `WebGPURenderer` level so standard PBR/TSL meshes,
+ * `InstancedMesh`es, and sibling `WebniteSystem` virtualized geometry all illuminate and
+ * reflect one another seamlessly. Call `setEnabled(false)` for clean bypass (e.g. Cartoon mode).
+ */
+export class WebLumenSystem {
+  public readonly renderer: WebGPURenderer;
+  public readonly scene: THREE.Scene;
+  public readonly camera: THREE.PerspectiveCamera;
+  public readonly proxies: ProxyRegistry;
+  public readonly lights: LightRegistry;
+  public readonly sky: DynamicSkyUniforms;
+  public readonly budget: WebLumenBudgetController;
+
+  private readonly _rcShBuffer: StorageBufferAttribute;
+  private readonly _worldPipeline: WorldVoxelSDFPipeline;
+  private readonly _rcPipeline: RadianceCascadePipeline;
+  private readonly _tiledLightPipeline: TiledLightPipeline;
+  private readonly _composite: HybridCompositeHandle;
+  private readonly _renderPipeline: RenderPipeline;
+
+  private _enabled = true;
+  private _renderMode: LumenRenderMode;
+  private _vizMode: LumenVizMode;
+  private _worldCenter: [number, number, number];
+  private _worldHalfExtentXZ: number;
+  private _worldHeightY: number;
+  private _worldVolumeDirty = true;
+  private _worldDirtyCounter = 0;
+  private _frameCounter = 0;
+  private _sunSkyState: LumenSunSkyState;
+
+  private readonly _renderSize = new THREE.Vector2();
+
+  constructor(
+    renderer: WebGPURenderer,
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    options: WebLumenOptions = {}
+  ) {
+    this.renderer = renderer;
+    this.scene = scene;
+    this.camera = camera;
+
+    this._worldCenter = options.worldCenter
+      ? [options.worldCenter[0], options.worldCenter[1], options.worldCenter[2]]
+      : [0, 7, 0];
+    this._worldHalfExtentXZ = options.worldHalfExtentXZ ?? 28;
+    this._worldHeightY = options.worldHeightY ?? 18;
+    this._renderMode = options.renderMode ?? 'hybrid';
+    this._vizMode = options.visualizationMode ?? 'final';
+
+    this.proxies = new ProxyRegistry();
+    this.lights = new LightRegistry();
+    this.sky = new DynamicSkyUniforms();
+    this.budget = new WebLumenBudgetController(options.quality ?? 'medium', options.targetFps ?? 60);
+
+    this._sunSkyState = sampleTimeOfDaySky(10.5);
+    this.sky.sync(this._sunSkyState);
+
+    // Shared Cascade 0 L1 SH buffer (written by RC3D Bake, read by World Multi-Bounce & Composite)
+    this._rcShBuffer = new StorageBufferAttribute(
+      new Float32Array(RC3D_C0_PROBE_COUNT * 4 * 4),
+      4
+    );
+
+    this._worldPipeline = new WorldVoxelSDFPipeline(
+      this.proxies.proxyBuffer,
+      this.lights.lightBuffer,
+      this._rcShBuffer,
+      this.sky,
+      this._worldCenter,
+      this._worldHalfExtentXZ,
+      this._worldHeightY
+    );
+    this._worldPipeline.uniforms.uMultiBounceGain.value = options.multiBounceGain ?? 0.55;
+
+    this._rcPipeline = new RadianceCascadePipeline(
+      this._worldPipeline.voxelSdfBuffer,
+      this._worldPipeline.voxelRadianceBuffer,
+      this._worldPipeline.uniforms,
+      this.sky,
+      this._rcShBuffer
+    );
+
+    this._tiledLightPipeline = new TiledLightPipeline(this.lights.lightBuffer);
+
+    this._composite = buildHybridCompositeGraph(
+      scene,
+      camera,
+      {
+        rcShBuffer: this._rcShBuffer,
+        voxelSdfBuffer: this._worldPipeline.voxelSdfBuffer,
+        voxelRadianceBuffer: this._worldPipeline.voxelRadianceBuffer,
+        lightBuffer: this.lights.lightBuffer,
+        tileLightIndicesBuffer: this._tiledLightPipeline.tileLightIndicesBuffer,
+        tileLightCountsBuffer: this._tiledLightPipeline.tileLightCountsBuffer,
+      },
+      this._worldPipeline.uniforms,
+      this.sky,
+      options.bloomStrength ?? 0.22
+    );
+
+    this._composite.uniforms.uGiIntensity.value = options.giIntensity ?? 1.0;
+    this._composite.uniforms.uReflectionIntensity.value = options.reflectionIntensity ?? 1.0;
+    this._composite.uniforms.uScreenSpaceStrength.value = options.screenSpaceStrength ?? 0.85;
+    this._composite.uniforms.uDirectLightIntensity.value = options.directLightIntensity ?? 1.0;
+    this._composite.uniforms.uRenderMode.value = LUMEN_RENDER_MODE_TO_INT[this._renderMode];
+    this._composite.uniforms.uVizMode.value = LUMEN_VIZ_MODE_TO_INT[this._vizMode];
+
+    this._renderPipeline = new RenderPipeline(renderer);
+    this._renderPipeline.outputNode = this._composite.outputNode;
+  }
+
+  /** Register static scene geometry (extracts conservative OBB proxies for GI & SDF shadows). */
+  public addStaticObject(root: THREE.Object3D, minExtent?: number): number {
+    const added = this.proxies.addStaticObject(root, minExtent);
+    if (added > 0) this._worldVolumeDirty = true;
+    return added;
+  }
+
+  /** Add a manual static OBB or sphere proxy (e.g. procedural wall/building/ground box). */
+  public addStaticProxy(proxy: LumenProxy): this {
+    this.proxies.addStaticProxy(proxy);
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  public clearStaticProxies(): this {
+    this.proxies.clearStaticProxies();
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  /** Register a moving `THREE.Object3D` whose OBB proxy updates automatically each frame. */
+  public addDynamicObject(obj: THREE.Object3D, minExtent?: number): this {
+    this.proxies.addDynamicObject(obj, minExtent);
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  /** Replace manual per-frame dynamic proxies. */
+  public setDynamicProxies(proxies: readonly LumenProxy[]): this {
+    this.proxies.setDynamicProxies(proxies);
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  /**
+   * Attach a sibling `WebniteSystem` so its coarse root clusters automatically stamp
+   * occlusion & color bounce into WebLumen's 3D SDF volume.
+   */
+  public attachWebnite(provider: WebniteProxyProviderLike): this {
+    this.proxies.attachWebnite(provider);
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  public detachWebnite(provider: WebniteProxyProviderLike): this {
+    this.proxies.detachWebnite(provider);
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  /** Replace the active set of dynamic analytic lights (point/spot/tube/rect). */
+  public setLights(lights: readonly LumenLight[]): this {
+    this.lights.setLights(lights);
+    return this;
+  }
+
+  /** Update sun & procedural sky directly from time-of-day hour `[0..24]`. */
+  public setTimeOfDay(hour: number): LumenSunSkyState {
+    sampleTimeOfDaySky(hour, this._sunSkyState);
+    this.sky.sync(this._sunSkyState);
+    return this._sunSkyState;
+  }
+
+  /** Manually set sun & sky parameters (e.g. syncing from `neon-city`'s `SceneManager`). */
+  public setSunSkyState(state: Partial<LumenSunSkyState>): void {
+    if (state.sunDirection) this._sunSkyState.sunDirection.copy(state.sunDirection).normalize();
+    if (state.sunColor) this._sunSkyState.sunColor.copy(state.sunColor);
+    if (state.sunIntensity !== undefined) this._sunSkyState.sunIntensity = state.sunIntensity;
+    if (state.skyZenithColor) this._sunSkyState.skyZenithColor.copy(state.skyZenithColor);
+    if (state.skyHorizonColor) this._sunSkyState.skyHorizonColor.copy(state.skyHorizonColor);
+    if (state.groundColor) this._sunSkyState.groundColor.copy(state.groundColor);
+    if (state.skyIntensity !== undefined) this._sunSkyState.skyIntensity = state.skyIntensity;
+    if (state.hour !== undefined) this._sunSkyState.hour = state.hour;
+    this.sky.sync(this._sunSkyState);
+  }
+
+  public getSunSkyState(): Readonly<LumenSunSkyState> {
+    return this._sunSkyState;
+  }
+
+  /**
+   * Reposition or rescale the world-space GI volume (e.g. tracking the camera focus target
+   * in a large city). Snaps translation to whole voxel multiples when `snapToVoxel = true`
+   * to prevent voxel shimmering during panning.
+   */
+  public setWorldBounds(
+    center: readonly [number, number, number],
+    halfExtentXZ = this._worldHalfExtentXZ,
+    heightY = this._worldHeightY,
+    snapToVoxel = true
+  ): void {
+    let cx = center[0];
+    let cy = center[1];
+    let cz = center[2];
+    if (snapToVoxel) {
+      const vx = (halfExtentXZ * 2) / VOXEL_DIM_X;
+      const vy = heightY / VOXEL_DIM_Y;
+      const vz = (halfExtentXZ * 2) / VOXEL_DIM_Z;
+      cx = Math.round(cx / vx) * vx;
+      cy = Math.round(cy / vy) * vy;
+      cz = Math.round(cz / vz) * vz;
+    }
+
+    const changed =
+      Math.abs(cx - this._worldCenter[0]) > 1e-4 ||
+      Math.abs(cy - this._worldCenter[1]) > 1e-4 ||
+      Math.abs(cz - this._worldCenter[2]) > 1e-4 ||
+      Math.abs(halfExtentXZ - this._worldHalfExtentXZ) > 1e-4 ||
+      Math.abs(heightY - this._worldHeightY) > 1e-4;
+
+    if (!changed) return;
+    this._worldCenter = [cx, cy, cz];
+    this._worldHalfExtentXZ = halfExtentXZ;
+    this._worldHeightY = heightY;
+    this._worldPipeline.setWorldBounds(this._worldCenter, halfExtentXZ, heightY);
+    this._worldVolumeDirty = true;
+  }
+
+  /** Toggle whether background sky pixels render WebLumen's dynamic sky or preserve `scene.background`. */
+  public setUseDynamicSkyBackground(use: boolean): void {
+    this._composite.uniforms.uUseSkyBackground.value = use ? 1.0 : 0.0;
+  }
+
+  public setRenderMode(mode: LumenRenderMode): void {
+    this._renderMode = mode;
+    this._composite.uniforms.uRenderMode.value = LUMEN_RENDER_MODE_TO_INT[mode];
+  }
+
+  public getRenderMode(): LumenRenderMode {
+    return this._renderMode;
+  }
+
+  public setVisualizationMode(mode: LumenVizMode): void {
+    this._vizMode = mode;
+    this._composite.uniforms.uVizMode.value = LUMEN_VIZ_MODE_TO_INT[mode];
+  }
+
+  public getVisualizationMode(): LumenVizMode {
+    return this._vizMode;
+  }
+
+  public setQuality(preset: LumenQualityPreset): void {
+    this.budget.setPreset(preset);
+  }
+
+  public setGiIntensity(value: number): void {
+    this._composite.uniforms.uGiIntensity.value = Math.max(0, value);
+  }
+
+  public setMultiBounceGain(value: number): void {
+    this._worldPipeline.uniforms.uMultiBounceGain.value = Math.max(0, Math.min(0.85, value));
+  }
+
+  public setReflectionIntensity(value: number): void {
+    this._composite.uniforms.uReflectionIntensity.value = Math.max(0, value);
+  }
+
+  public setDirectLightIntensity(value: number): void {
+    this._composite.uniforms.uDirectLightIntensity.value = Math.max(0, value);
+  }
+
+  public setScreenSpaceStrength(value: number): void {
+    this._composite.uniforms.uScreenSpaceStrength.value = Math.max(0, Math.min(1.5, value));
+  }
+
+  public setBloomStrength(value: number): void {
+    if (this._composite.bloomNode?.strength) {
+      this._composite.bloomNode.strength.value = Math.max(0, value);
+    }
+  }
+
+  /** Enable or disable WebLumen cleanly (when false, `render()` falls back to stock `renderer.render()`). */
+  public setEnabled(enabled: boolean): void {
+    this._enabled = enabled;
+  }
+
+  public isEnabled(): boolean {
+    return this._enabled;
+  }
+
+  /**
+   * Asynchronously precompile all WebLumen compute shaders (Voxelizer, 3D SDF, RC3D, Tiled Lights)
+   * and scene render pipelines off the main thread during startup loading screens.
+   */
+  public async prewarm(onProgress?: (progress: LumenPrewarmProgress) => void): Promise<void> {
+    const computeNodes: any[] = [
+      this._worldPipeline.voxelizeCompute,
+      this._worldPipeline.sdfPassXCompute,
+      this._worldPipeline.sdfPassYCompute,
+      this._worldPipeline.sdfPassZCompute,
+      this._worldPipeline.lightVoxelsCompute,
+      ...this._rcPipeline.traceComputes,
+      ...this._rcPipeline.mergeComputes,
+      this._rcPipeline.bakeShCompute,
+      this._tiledLightPipeline.cullCompute,
+    ];
+
+    const totalCompute = computeNodes.length;
+    onProgress?.({ stage: 'compute', completed: 0, total: totalCompute });
+
+    const anyRenderer = this.renderer as any;
+    if (typeof anyRenderer.compileComputeAsync === 'function') {
+      for (let i = 0; i < totalCompute; i++) {
+        await anyRenderer.compileComputeAsync(computeNodes[i]);
+        onProgress?.({ stage: 'compute', completed: i + 1, total: totalCompute });
+      }
+    }
+
+    onProgress?.({ stage: 'render', completed: 0, total: 1 });
+    if (typeof anyRenderer.compileAsync === 'function') {
+      await anyRenderer.compileAsync(this.scene, this.camera);
+    }
+    onProgress?.({ stage: 'render', completed: 1, total: 1 });
+  }
+
+  /**
+   * Dispatch GPU compute passes (Voxel/SDF update if dirty, Surface Multi-Bounce Radiance,
+   * 4-Cascade 3D Radiance Cascades Trace + Merge + L1 SH Bake, and 16x16 Tiled Light Culling).
+   */
+  public update(): void {
+    if (!this._enabled) return;
+
+    this.budget.recordFrame(typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const q = this.budget.params;
+
+    // Sync quality parameters to GPU uniforms
+    this._rcPipeline.uMaxTraceSteps.value = q.rcMaxSteps;
+    this._composite.uniforms.uSsSteps.value = q.ssSteps;
+    this._composite.uniforms.uSsrSteps.value = q.ssrSteps;
+    this._composite.uniforms.uSsrStepGrowth.value = q.ssrStepGrowth;
+    this._composite.uniforms.uWorldReflSteps.value = q.worldReflSteps;
+    this._composite.uniforms.uDirectShadowSteps.value = q.directShadowSteps;
+    this._composite.uniforms.uFrameIndex.value = this._frameCounter;
+
+    // Sync camera matrices for Tiled Lights & Hybrid Composite
+    this.camera.updateMatrixWorld();
+    this.renderer.getSize(this._renderSize);
+    const dpr = this.renderer.getPixelRatio();
+    const vpW = Math.max(1, Math.round(this._renderSize.x * dpr));
+    const vpH = Math.max(1, Math.round(this._renderSize.y * dpr));
+
+    this._tiledLightPipeline.syncCamera(this.camera, vpW, vpH, this.lights.activeCount);
+    (this._composite.uniforms.uProjMatrix.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
+    this._composite.uniforms.uProjScaleX.value = this.camera.projectionMatrix.elements[0];
+    (this._composite.uniforms.uProjMatrixInv.value as THREE.Matrix4).copy(
+      this.camera.projectionMatrixInverse
+    );
+    (this._composite.uniforms.uCameraWorldMatrix.value as THREE.Matrix4).copy(
+      this.camera.matrixWorld
+    );
+    this.camera.getWorldPosition(this._composite.uniforms.uCameraPos.value as THREE.Vector3);
+    this._composite.uniforms.uTilesX.value = this._tiledLightPipeline.tilesX;
+    this._composite.uniforms.uTilesY.value = this._tiledLightPipeline.tilesY;
+
+    if (this._renderMode === 'off') {
+      this._frameCounter++;
+      return;
+    }
+
+    const computeQueue: any[] = [];
+
+    // 1. Update world-space Voxel/SDF volume when static/bounds dirty OR dynamic proxies exist
+    const needsVoxelUpdate =
+      this._worldVolumeDirty || this.proxies.isDirty || this.proxies.hasDynamicSources();
+
+    const wantsWorld = this._renderMode === 'hybrid' || this._renderMode === 'world-only';
+    const shouldRefreshRC = this._frameCounter % q.rcUpdateInterval === 0 || this._worldVolumeDirty;
+
+    if (wantsWorld && needsVoxelUpdate && shouldRefreshRC) {
+      this.proxies.syncToGPU(this._worldVolumeDirty);
+      this._worldPipeline.uniforms.uProxyCount.value = this.proxies.activeCount;
+      computeQueue.push(
+        this._worldPipeline.voxelizeCompute,
+        this._worldPipeline.sdfPassXCompute,
+        this._worldPipeline.sdfPassYCompute,
+        this._worldPipeline.sdfPassZCompute
+      );
+      this._worldVolumeDirty = false;
+      this._worldDirtyCounter++;
+    }
+
+    // 2. Surface Radiance Injection + 4-Cascade 3D Radiance Cascades + L1 SH Bake
+    if (wantsWorld && shouldRefreshRC) {
+      this._worldPipeline.uniforms.uLightCount.value = this.lights.activeCount;
+      computeQueue.push(
+        this._worldPipeline.lightVoxelsCompute,
+        ...this._rcPipeline.traceComputes,
+        ...this._rcPipeline.mergeComputes,
+        this._rcPipeline.bakeShCompute
+      );
+    }
+
+    // 3. 16x16 Screen-Tile Analytic Many-Light Culling
+    computeQueue.push(this._tiledLightPipeline.cullCompute);
+
+    this.renderer.compute(computeQueue);
+    this._frameCounter++;
+  }
+
+  /**
+   * Execute GPU lighting compute passes and render the scene through WebLumen's
+   * Hybrid MRT `PostProcessing` pipeline (or stock `renderer.render()` when disabled).
+   */
+  public render(): void {
+    if (!this._enabled) {
+      this.renderer.render(this.scene, this.camera);
+      return;
+    }
+    this.update();
+    this._renderPipeline.render();
+  }
+
+  public getStats(): LumenStats {
+    return {
+      enabled: this._enabled,
+      renderMode: this._renderMode,
+      visualizationMode: this._vizMode,
+      quality: this.budget.preset,
+      activeQualityTier: this.budget.activeTier,
+      voxelResolution: [VOXEL_DIM_X, VOXEL_DIM_Y, VOXEL_DIM_Z],
+      totalVoxels: VOXEL_TOTAL_COUNT,
+      cascadeCount: RC3D_CASCADE_COUNT,
+      totalCascadeRays: RC3D_TOTAL_RAYS,
+      staticProxyCount: this.proxies.staticCount,
+      dynamicProxyCount: this.proxies.dynamicCount,
+      activeLightCount: this.lights.activeCount,
+      screenTiles: [this._tiledLightPipeline.tilesX, this._tiledLightPipeline.tilesY],
+      smoothedFps: Math.round(this.budget.smoothedFps * 10) / 10,
+      worldVolumeDirtyCount: this._worldDirtyCounter,
+    };
+  }
+
+  public dispose(): void {
+    (this._renderPipeline as any).dispose?.();
+  }
+}

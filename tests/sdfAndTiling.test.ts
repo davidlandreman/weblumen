@@ -1,0 +1,169 @@
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import {
+  LIGHT_VEC4_STRIDE,
+  LightRegistry,
+  PROXY_VEC4_STRIDE,
+  ProxyRegistry,
+  WebLumenBudgetController,
+  computeExact3DSdfCPU,
+  obbSignedDistanceCPU,
+  sampleTimeOfDaySky,
+  sphereIntersectsTileCPU,
+} from '../src/lib/index.js';
+
+describe('3D Exact Euclidean Distance Transform & OBB SDF', () => {
+  it('matches brute-force 3D Euclidean distances exactly on an anisotropic grid', () => {
+    const dims = { nx: 10, ny: 6, nz: 8 };
+    const vx = 0.5;
+    const vy = 0.75;
+    const vz = 1.0;
+    const occ = new Float32Array(dims.nx * dims.ny * dims.nz);
+    const solids: [number, number, number][] = [
+      [2, 1, 3],
+      [7, 4, 6],
+      [5, 0, 1],
+    ];
+    const idx = (x: number, y: number, z: number) => (z * dims.ny + y) * dims.nx + x;
+    for (const [x, y, z] of solids) occ[idx(x, y, z)] = 1.0;
+
+    const sdf = computeExact3DSdfCPU(occ, dims, vx, vy, vz);
+
+    for (let z = 0; z < dims.nz; z++) {
+      for (let y = 0; y < dims.ny; y++) {
+        for (let x = 0; x < dims.nx; x++) {
+          let expected = Infinity;
+          for (const [sx, sy, sz] of solids) {
+            const d = Math.hypot((x - sx) * vx, (y - sy) * vy, (z - sz) * vz);
+            if (d < expected) expected = d;
+          }
+          expect(sdf[idx(x, y, z)]).toBeCloseTo(expected, 5);
+        }
+      }
+    }
+  });
+
+  it('computes exact rotated OBB signed distance', () => {
+    const angle = Math.PI / 4;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const ax: [number, number, number] = [c, 0, -s];
+    const ay: [number, number, number] = [0, 1, 0];
+    const az: [number, number, number] = [s, 0, c];
+
+    // Inside center -> negative min half-extent
+    expect(obbSignedDistanceCPU(0, 0, 0, 0, 0, 0, ax, ay, az, 2, 1, 3)).toBeCloseTo(-1, 5);
+    // Along rotated +ax at distance 4 -> outside by 2
+    expect(obbSignedDistanceCPU(4 * c, 0, -4 * s, 0, 0, 0, ax, ay, az, 2, 1, 3)).toBeCloseTo(2, 5);
+  });
+});
+
+describe('2D Screen-Tile Many-Light Frustum Culling', () => {
+  it('accepts overlapping tiles, rejects off-tile and behind-camera lights', () => {
+    const cam = new THREE.PerspectiveCamera(60, 16 / 9, 0.5, 200);
+    cam.updateProjectionMatrix();
+    const p00 = cam.projectionMatrix.elements[0];
+    const p11 = cam.projectionMatrix.elements[5];
+
+    // Light dead-center at z = -10, radius = 1 -> hits center tiles (39, 22), misses corner (0, 0)
+    expect(sphereIntersectsTileCPU(0, 0, -10, 1.0, 39, 22, 80, 45, p00, p11, 0.5)).toBe(true);
+    expect(sphereIntersectsTileCPU(0, 0, -10, 1.0, 0, 0, 80, 45, p00, p11, 0.5)).toBe(false);
+
+    // Light behind camera (z = +5, radius = 2) -> rejected everywhere
+    expect(sphereIntersectsTileCPU(0, 0, 5, 2.0, 39, 22, 80, 45, p00, p11, 0.5)).toBe(false);
+
+    // Light straddling near plane (z = -0.5, radius = 3) -> conservatively included
+    expect(sphereIntersectsTileCPU(0, 0, -0.5, 3.0, 0, 0, 80, 45, p00, p11, 0.5)).toBe(true);
+  });
+});
+
+describe('ProxyRegistry, LightRegistry, Sky & Adaptive Budget', () => {
+  it('extracts Three.js meshes and duck-typed Webnite coarse cluster proxies', () => {
+    const registry = new ProxyRegistry(64);
+    const wall = new THREE.Mesh(
+      new THREE.BoxGeometry(4, 6, 1),
+      new THREE.MeshStandardMaterial({ color: '#cc5533', roughness: 0.85 })
+    );
+    wall.position.set(2, 3, -4);
+    wall.updateMatrixWorld(true);
+
+    expect(registry.addStaticObject(wall)).toBe(1);
+
+    const m = new THREE.Matrix4().makeTranslation(5, 1, 2);
+    registry.attachWebnite({
+      getRevision: () => 1,
+      isEnabled: () => true,
+      getCoarseProxyBatches: () => [
+        {
+          batchKey: 'tree_01',
+          localBounds: { cx: 0, cy: 2, cz: 0, radius: 2.5 },
+          coarseClusterBounds: [{ cx: 0, cy: 2, cz: 0, radius: 2.2 }],
+          albedoTint: new THREE.Color('#4a8840'),
+          emissiveColor: new THREE.Color('#000000'),
+          emissiveIntensity: 0,
+          useInstanceColor: false,
+          instances: [{ matrixWorld: m, color: new THREE.Color('#ffffff'), visible: true }],
+        },
+      ],
+    });
+
+    registry.syncToGPU(true);
+    expect(registry.staticCount).toBe(1);
+    expect(registry.dynamicCount).toBe(1);
+    expect(registry.activeCount).toBe(2);
+
+    // Verify packed Webnite sphere proxy world center = (5, 3, 2) and kind = 1 (sphere)
+    const base = PROXY_VEC4_STRIDE * 4;
+    expect(registry.proxyDataArray[base + 0]).toBeCloseTo(5);
+    expect(registry.proxyDataArray[base + 1]).toBeCloseTo(3);
+    expect(registry.proxyDataArray[base + 2]).toBeCloseTo(2);
+    expect(registry.proxyDataArray[base + 3]).toBe(1);
+  });
+
+  it('packs tube, spot, point, and rect lights cleanly and adapts quality under load', () => {
+    const lights = new LightRegistry(32);
+    lights.setLights([
+      {
+        kind: 'tube',
+        position: [0, 5, -2],
+        directionOrEnd: [0, 5, 4],
+        color: [1, 0.2, 0.6],
+        intensity: 10,
+        range: 15,
+      },
+      {
+        kind: 'spot',
+        position: [1, 1, 0],
+        directionOrEnd: [0, 0, -5],
+        color: [1, 1, 1],
+        intensity: 20,
+        range: 18,
+      },
+    ]);
+    expect(lights.activeCount).toBe(2);
+    // Tube preserves raw endpoint [0, 5, 4] and kind = 2
+    expect(lights.lightDataArray[8]).toBeCloseTo(0);
+    expect(lights.lightDataArray[9]).toBeCloseTo(5);
+    expect(lights.lightDataArray[10]).toBeCloseTo(4);
+    expect(lights.lightDataArray[11]).toBe(2);
+    // Spot normalizes direction to [0, 0, -1] and kind = 1
+    const sBase = LIGHT_VEC4_STRIDE * 4;
+    expect(lights.lightDataArray[sBase + 10]).toBeCloseTo(-1);
+    expect(lights.lightDataArray[sBase + 11]).toBe(1);
+
+    // Dynamic sky transitions cleanly from bright midday to dark night
+    const noon = sampleTimeOfDaySky(12);
+    const night = sampleTimeOfDaySky(22);
+    expect(noon.sunIntensity).toBeGreaterThan(night.sunIntensity * 10);
+
+    // Adaptive FPS controller drops tier when FPS stays below target
+    const budget = new WebLumenBudgetController('adaptive-fps', 60);
+    expect(budget.activeTier).toBe('medium');
+    let t = 1000;
+    for (let i = 0; i < 60; i++) {
+      t += 35; // ~28.5 FPS
+      budget.recordFrame(t);
+    }
+    expect(budget.activeTier).toBe('low');
+  });
+});
