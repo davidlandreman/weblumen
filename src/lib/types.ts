@@ -98,6 +98,13 @@ export interface LumenProxy {
   readonly roughness?: number;
 }
 
+/** Axis-aligned world bounds of the active WebLumen voxel/SDF volume. */
+export interface LumenVolumeBounds {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+  readonly voxelSize: readonly [number, number, number];
+}
+
 /**
  * Duck-typed interface matching `WebniteSystem` (from the sibling `webnite` library)
  * so `weblumen` integrates cleanly with Webnite without a hard runtime dependency.
@@ -105,6 +112,8 @@ export interface LumenProxy {
 export interface WebniteProxyProviderLike {
   getRevision(): number;
   isEnabled(): boolean;
+  /** Optional prewarm helper to reveal 0-instance Webnite batches during MRT shader compilation. */
+  setPrewarmVisible?(visible: boolean): void;
   getCoarseProxyBatches(): ReadonlyArray<{
     readonly batchKey: string;
     readonly localBounds: { cx: number; cy: number; cz: number; radius: number };
@@ -118,6 +127,7 @@ export interface WebniteProxyProviderLike {
     readonly emissiveColor: THREE.Color;
     readonly emissiveIntensity: number;
     readonly useInstanceColor: boolean;
+    readonly giProxy?: boolean;
     readonly instances: ReadonlyArray<{
       readonly matrixWorld: THREE.Matrix4;
       readonly color: THREE.Color;
@@ -194,6 +204,11 @@ export interface WebLumenOptions {
   bloomStrength?: number;
   /** Enable velocity-guided temporal stability (default true). */
   temporalStability?: boolean;
+  /**
+   * Amortize dynamic-proxy voxel/SDF refreshes every N frames when the world volume bounds
+   * and static proxies have not changed (default 1; set 2–3 in large dynamic city scenes).
+   */
+  voxelUpdateInterval?: number;
 }
 
 /** Live telemetry reported by `WebLumenSystem.getStats()`. */

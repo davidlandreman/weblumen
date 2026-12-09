@@ -120,6 +120,67 @@ describe('ProxyRegistry, LightRegistry, Sky & Adaptive Budget', () => {
     expect(registry.proxyDataArray[base + 3]).toBe(1);
   });
 
+  it('culls out-of-volume proxies, filters giProxy=false, and manages named static groups', () => {
+    const registry = new ProxyRegistry(32);
+    registry.setStaticProxyGroup('buildings', [
+      { kind: 'box', center: [0, 4, 0], halfExtents: [4, 4, 4], albedo: [0.7, 0.7, 0.7] },
+      { kind: 'box', center: [200, 4, 0], halfExtents: [4, 4, 4], albedo: [0.7, 0.7, 0.7] },
+    ]);
+
+    const nearMat = new THREE.Matrix4().makeTranslation(6, 1, 0);
+    const farMat = new THREE.Matrix4().makeTranslation(180, 1, 0);
+    registry.attachWebnite({
+      getRevision: () => 1,
+      isEnabled: () => true,
+      getCoarseProxyBatches: () => [
+        {
+          batchKey: 'car_body',
+          localBounds: { cx: 0, cy: 0.7, cz: 0, radius: 2.0 },
+          coarseClusterBounds: [
+            { cx: -0.5, cy: 0.7, cz: 0, radius: 1.2 },
+            { cx: 0.5, cy: 0.7, cz: 0, radius: 1.2 },
+          ],
+          albedoTint: new THREE.Color('#cc3322'),
+          emissiveColor: new THREE.Color('#000000'),
+          emissiveIntensity: 0,
+          useInstanceColor: false,
+          giProxy: true,
+          instances: [
+            { matrixWorld: nearMat, color: new THREE.Color('#ffffff'), visible: true },
+            { matrixWorld: farMat, color: new THREE.Color('#ffffff'), visible: true },
+          ],
+        },
+        {
+          batchKey: 'decal_ignored',
+          localBounds: { cx: 0, cy: 1, cz: 0, radius: 2.0 },
+          coarseClusterBounds: [{ cx: 0, cy: 1, cz: 0, radius: 2.0 }],
+          albedoTint: new THREE.Color('#ffffff'),
+          emissiveColor: new THREE.Color('#000000'),
+          emissiveIntensity: 0,
+          useInstanceColor: false,
+          giProxy: false,
+          instances: [{ matrixWorld: nearMat, color: new THREE.Color('#ffffff'), visible: true }],
+        },
+      ],
+    });
+
+    const bounds = {
+      min: [-20, -2, -20] as const,
+      max: [20, 20, 20] as const,
+      voxelSize: [1.5, 1.0, 1.5] as const,
+    };
+    registry.syncToGPU(true, bounds);
+    // Only in-volume building + 1 collapsed in-volume car sphere (far proxies + giProxy:false skipped)
+    expect(registry.staticCount).toBe(1);
+    expect(registry.dynamicCount).toBe(1);
+    expect(registry.activeCount).toBe(2);
+
+    registry.removeStaticGroup('buildings');
+    registry.syncToGPU(true, bounds);
+    expect(registry.staticCount).toBe(0);
+    expect(registry.dynamicCount).toBe(1);
+  });
+
   it('packs tube, spot, point, and rect lights cleanly and adapts quality under load', () => {
     const lights = new LightRegistry(32);
     lights.setLights([

@@ -3,6 +3,7 @@ import { StorageBufferAttribute } from 'three/webgpu';
 import {
   MAX_LUMEN_PROXIES,
   type LumenProxy,
+  type LumenVolumeBounds,
   type WebniteProxyProviderLike,
 } from '../types.js';
 
@@ -105,6 +106,97 @@ export function extractMeshProxy(mesh: THREE.Mesh, matrixWorld?: THREE.Matrix4):
   };
 }
 
+function proxyOverlapsVolume(p: LumenProxy, min: readonly [number, number, number], max: readonly [number, number, number], pad: number): boolean {
+  const hx = p.halfExtents[0];
+  const hy = p.halfExtents[1];
+  const hz = p.halfExtents[2];
+  let ex = hx;
+  let ey = hy;
+  let ez = hz;
+  if (p.kind !== 'sphere' && p.axisX && p.axisY) {
+    const ax = p.axisX;
+    const ay = p.axisY;
+    const az = p.axisZ ?? [
+      ax[1] * ay[2] - ax[2] * ay[1],
+      ax[2] * ay[0] - ax[0] * ay[2],
+      ax[0] * ay[1] - ax[1] * ay[0],
+    ];
+    ex = Math.abs(ax[0]) * hx + Math.abs(ay[0]) * hy + Math.abs(az[0]) * hz;
+    ey = Math.abs(ax[1]) * hx + Math.abs(ay[1]) * hy + Math.abs(az[1]) * hz;
+    ez = Math.abs(ax[2]) * hx + Math.abs(ay[2]) * hy + Math.abs(az[2]) * hz;
+  }
+  const cx = p.center[0];
+  const cy = p.center[1];
+  const cz = p.center[2];
+  return (
+    cx + ex >= min[0] - pad &&
+    cx - ex <= max[0] + pad &&
+    cy + ey >= min[1] - pad &&
+    cy - ey <= max[1] + pad &&
+    cz + ez >= min[2] - pad &&
+    cz - ez <= max[2] + pad
+  );
+}
+
+function proxyPriorityScore(p: LumenProxy, volCenterX: number, volCenterY: number, volCenterZ: number): number {
+  const dx = p.center[0] - volCenterX;
+  const dy = p.center[1] - volCenterY;
+  const dz = p.center[2] - volCenterZ;
+  const distSq = dx * dx + dy * dy + dz * dz;
+  const maxExt = Math.max(p.halfExtents[0], p.halfExtents[1], p.halfExtents[2], 0.5);
+  // Large structural proxies (ground slabs, tall buildings) and closer objects sort first (smaller score)
+  return distSq / (maxExt * maxExt + 4.0);
+}
+
+function collectObjectProxies(root: THREE.Object3D, minExtent: number, target: LumenProxy[]): number {
+  root.updateMatrixWorld(true);
+  let added = 0;
+  const isLargeEnough = (p: LumenProxy) =>
+    Math.max(p.halfExtents[0], p.halfExtents[1], p.halfExtents[2]) * 2 >= minExtent;
+
+  root.traverse((obj) => {
+    if (!obj.visible) return;
+    if ((obj as THREE.InstancedMesh).isInstancedMesh) {
+      const inst = obj as THREE.InstancedMesh;
+      for (let i = 0; i < inst.count; i++) {
+        inst.getMatrixAt(i, _tmpMat4);
+        _tmpMat4.premultiply(inst.matrixWorld);
+        const proxy = extractMeshProxy(inst, _tmpMat4);
+        if (proxy && isLargeEnough(proxy)) {
+          if (inst.instanceColor) {
+            inst.getColorAt(i, _tmpColor);
+            target.push({
+              ...proxy,
+              albedo: [
+                proxy.albedo[0] * _tmpColor.r,
+                proxy.albedo[1] * _tmpColor.g,
+                proxy.albedo[2] * _tmpColor.b,
+              ],
+            });
+          } else {
+            target.push(proxy);
+          }
+          added++;
+        }
+      }
+    } else if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      // Skip transparent/sky helper meshes or empty proxy meshes (like Webnite proxy meshes)
+      if (!mesh.geometry?.attributes?.position) return;
+      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      if (mat && (mat as THREE.Material).transparent && (mat as THREE.Material).opacity < 0.5) {
+        return;
+      }
+      const proxy = extractMeshProxy(mesh);
+      if (proxy && isLargeEnough(proxy)) {
+        target.push(proxy);
+        added++;
+      }
+    }
+  });
+  return added;
+}
+
 /**
  * Manages static & dynamic world-space geometry proxies (standard Three.js meshes,
  * manual OBB/sphere proxies, and attached `WebniteSystem` coarse cluster proxies)
@@ -115,6 +207,7 @@ export class ProxyRegistry {
   public readonly proxyBuffer: StorageBufferAttribute;
 
   private readonly _staticProxies: LumenProxy[] = [];
+  private readonly _staticGroups = new Map<string, LumenProxy[]>();
   private readonly _dynamicProxies: LumenProxy[] = [];
   private readonly _dynamicObjects: Array<{ obj: THREE.Object3D; minExtent: number }> = [];
   private readonly _webniteProviders = new Set<WebniteProxyProviderLike>();
@@ -156,10 +249,35 @@ export class ProxyRegistry {
     return this;
   }
 
-  /** Clear all static proxies (useful when rebuilding a procedural city block). */
+  /** Clear all static proxies (both ungrouped and named groups). */
   public clearStaticProxies(): this {
     this._staticProxies.length = 0;
+    this._staticGroups.clear();
     this._dirty = true;
+    return this;
+  }
+
+  /** Replace a named group of manual static proxies without affecting other static groups. */
+  public setStaticProxyGroup(key: string, proxies: readonly LumenProxy[]): this {
+    this._staticGroups.set(key, proxies.slice());
+    this._dirty = true;
+    return this;
+  }
+
+  /** Replace a named static proxy group by extracting OBBs from a `THREE.Object3D` subtree. */
+  public setStaticObjectGroup(key: string, root: THREE.Object3D, minExtent = 0.45): number {
+    const list: LumenProxy[] = [];
+    const added = collectObjectProxies(root, minExtent, list);
+    this._staticGroups.set(key, list);
+    this._dirty = true;
+    return added;
+  }
+
+  /** Remove a named static proxy group. */
+  public removeStaticGroup(key: string): this {
+    if (this._staticGroups.delete(key)) {
+      this._dirty = true;
+    }
     return this;
   }
 
@@ -169,47 +287,7 @@ export class ProxyRegistry {
    * (filtering out tiny sub-voxel details like lenses or handles that would bloat into coarse voxels).
    */
   public addStaticObject(root: THREE.Object3D, minExtent = 0.45): number {
-    root.updateMatrixWorld(true);
-    let added = 0;
-    const isLargeEnough = (p: LumenProxy) =>
-      Math.max(p.halfExtents[0], p.halfExtents[1], p.halfExtents[2]) * 2 >= minExtent;
-
-    root.traverse((obj) => {
-      if (!obj.visible) return;
-      if ((obj as THREE.InstancedMesh).isInstancedMesh) {
-        const inst = obj as THREE.InstancedMesh;
-        for (let i = 0; i < inst.count; i++) {
-          inst.getMatrixAt(i, _tmpMat4);
-          _tmpMat4.premultiply(inst.matrixWorld);
-          const proxy = extractMeshProxy(inst, _tmpMat4);
-          if (proxy && isLargeEnough(proxy)) {
-            if (inst.instanceColor) {
-              inst.getColorAt(i, _tmpColor);
-              this._staticProxies.push({
-                ...proxy,
-                albedo: [
-                  proxy.albedo[0] * _tmpColor.r,
-                  proxy.albedo[1] * _tmpColor.g,
-                  proxy.albedo[2] * _tmpColor.b,
-                ],
-              });
-            } else {
-              this._staticProxies.push(proxy);
-            }
-            added++;
-          }
-        }
-      } else if ((obj as THREE.Mesh).isMesh) {
-        const mesh = obj as THREE.Mesh;
-        // Skip transparent/sky helper meshes or empty proxy meshes (like Webnite proxy meshes)
-        if (!mesh.geometry?.attributes?.position) return;
-        const proxy = extractMeshProxy(mesh);
-        if (proxy && isLargeEnough(proxy)) {
-          this._staticProxies.push(proxy);
-          added++;
-        }
-      }
-    });
+    const added = collectObjectProxies(root, minExtent, this._staticProxies);
     if (added > 0) this._dirty = true;
     return added;
   }
@@ -251,6 +329,10 @@ export class ProxyRegistry {
     return this;
   }
 
+  public getAttachedWebniteProviders(): ReadonlySet<WebniteProxyProviderLike> {
+    return this._webniteProviders;
+  }
+
   public hasDynamicSources(): boolean {
     return (
       this._dynamicObjects.length > 0 ||
@@ -261,14 +343,29 @@ export class ProxyRegistry {
 
   /**
    * Pack all active static, dynamic, and Webnite proxies into `proxyBuffer`.
+   * When `volumeBounds` is provided, proxies outside the active GI volume are culled
+   * and in-volume candidates are prioritized by size & proximity to the volume center
+   * so city-scale scenes never starve nearby geometry or waste GPU voxelizer cycles.
    * Returns `true` if GPU buffer contents were uploaded.
    */
-  public syncToGPU(force = false): boolean {
+  public syncToGPU(force = false, volumeBounds?: LumenVolumeBounds): boolean {
     if (!force && !this._dirty && !this.hasDynamicSources()) {
       return false;
     }
 
     const maxCount = Math.floor(this.proxyDataArray.length / (PROXY_VEC4_STRIDE * 4));
+    const hasVol = volumeBounds !== undefined;
+    const vMin = volumeBounds?.min ?? [-1e9, -1e9, -1e9];
+    const vMax = volumeBounds?.max ?? [1e9, 1e9, 1e9];
+    const maxVox = volumeBounds
+      ? Math.max(volumeBounds.voxelSize[0], volumeBounds.voxelSize[1], volumeBounds.voxelSize[2])
+      : 0.75;
+    const pad = maxVox * 1.5;
+    const volCX = hasVol ? (vMin[0] + vMax[0]) * 0.5 : 0;
+    const volCY = hasVol ? (vMin[1] + vMax[1]) * 0.5 : 0;
+    const volCZ = hasVol ? (vMin[2] + vMax[2]) * 0.5 : 0;
+    const minWebniteDiameter = Math.max(0.45, maxVox * 0.48);
+
     let cursor = 0;
 
     const writeProxy = (p: LumenProxy): boolean => {
@@ -319,44 +416,61 @@ export class ProxyRegistry {
       return true;
     };
 
-    // 1. Static proxies
-    this._staticCount = 0;
+    // 1. Gather in-volume static proxies (ungrouped + named groups)
+    const staticCandidates: LumenProxy[] = [];
     for (let i = 0; i < this._staticProxies.length; i++) {
-      if (!writeProxy(this._staticProxies[i])) break;
-      this._staticCount++;
+      const p = this._staticProxies[i];
+      if (!hasVol || proxyOverlapsVolume(p, vMin, vMax, pad)) {
+        staticCandidates.push(p);
+      }
+    }
+    for (const groupList of this._staticGroups.values()) {
+      for (let i = 0; i < groupList.length; i++) {
+        const p = groupList[i];
+        if (!hasVol || proxyOverlapsVolume(p, vMin, vMax, pad)) {
+          staticCandidates.push(p);
+        }
+      }
     }
 
-    // 2. Manual dynamic proxies
-    const dynStart = cursor;
+    // 2. Gather in-volume dynamic proxies (manual + dynamic objects + attached Webnite providers)
+    const dynCandidates: LumenProxy[] = [];
     for (let i = 0; i < this._dynamicProxies.length; i++) {
-      if (!writeProxy(this._dynamicProxies[i])) break;
+      const p = this._dynamicProxies[i];
+      if (!hasVol || proxyOverlapsVolume(p, vMin, vMax, pad)) {
+        dynCandidates.push(p);
+      }
     }
 
-    // 3. Dynamic Three.js objects (skipping sub-voxel detail meshes like headlight lenses)
     for (let i = 0; i < this._dynamicObjects.length; i++) {
       const { obj: root, minExtent } = this._dynamicObjects[i];
       if (!root.visible) continue;
       root.updateMatrixWorld(true);
       root.traverse((obj) => {
-        if (cursor >= maxCount || !obj.visible) return;
+        if (!obj.visible) return;
         if ((obj as THREE.Mesh).isMesh) {
           const mesh = obj as THREE.Mesh;
           if (!mesh.geometry?.attributes?.position) return;
           const p = extractMeshProxy(mesh);
-          if (p && Math.max(p.halfExtents[0], p.halfExtents[1], p.halfExtents[2]) * 2 >= minExtent) {
-            writeProxy(p);
+          if (
+            p &&
+            Math.max(p.halfExtents[0], p.halfExtents[1], p.halfExtents[2]) * 2 >= minExtent &&
+            (!hasVol || proxyOverlapsVolume(p, vMin, vMax, pad))
+          ) {
+            dynCandidates.push(p);
           }
         }
       });
     }
 
-    // 4. Attached Webnite providers (coarse root-cluster bounding spheres)
     for (const provider of this._webniteProviders) {
       if (!provider.isEnabled()) continue;
       const batches = provider.getCoarseProxyBatches();
       for (const batch of batches) {
+        if (batch.giProxy === false) continue;
+        const lb = batch.localBounds;
         for (const inst of batch.instances) {
-          if (!inst.visible || cursor >= maxCount) continue;
+          if (!inst.visible) continue;
           const e = inst.matrixWorld.elements;
           const maxScale = Math.max(
             Math.hypot(e[0], e[1], e[2]),
@@ -364,6 +478,24 @@ export class ProxyRegistry {
             Math.hypot(e[8], e[9], e[10]),
             1e-4
           );
+          const worldRadius = Math.max(lb.radius * maxScale, 0.2);
+          // Skip tiny sub-voxel details (flower petals, signal lenses, handles) so they don't bloat
+          if (worldRadius * 2 < minWebniteDiameter) continue;
+
+          // Fast instance-level volume cull before touching coarse cluster spheres
+          _tmpCenter.set(lb.cx, lb.cy, lb.cz).applyMatrix4(inst.matrixWorld);
+          if (
+            hasVol &&
+            (_tmpCenter.x + worldRadius < vMin[0] - pad ||
+              _tmpCenter.x - worldRadius > vMax[0] + pad ||
+              _tmpCenter.y + worldRadius < vMin[1] - pad ||
+              _tmpCenter.y - worldRadius > vMax[1] + pad ||
+              _tmpCenter.z + worldRadius < vMin[2] - pad ||
+              _tmpCenter.z - worldRadius > vMax[2] + pad)
+          ) {
+            continue;
+          }
+
           const ar = batch.useInstanceColor
             ? batch.albedoTint.r * inst.color.r
             : batch.albedoTint.r;
@@ -379,24 +511,82 @@ export class ProxyRegistry {
             batch.emissiveColor.b * batch.emissiveIntensity,
           ];
 
-          for (const b of batch.coarseClusterBounds) {
+          // Collapse compact Webnite instances into 1 sphere when <= ~1.65 voxels wide
+          if (worldRadius <= maxVox * 1.65 || batch.coarseClusterBounds.length <= 1) {
+            const b = batch.coarseClusterBounds.length === 1 ? batch.coarseClusterBounds[0] : lb;
             _tmpCenter.set(b.cx, b.cy, b.cz).applyMatrix4(inst.matrixWorld);
             const r = Math.max(b.radius * maxScale, 0.2);
-            if (
-              !writeProxy({
+            dynCandidates.push({
+              kind: 'sphere',
+              center: [_tmpCenter.x, _tmpCenter.y, _tmpCenter.z],
+              halfExtents: [r, r, r],
+              albedo: [ar, ag, ab],
+              emissive: em,
+              roughness: 0.75,
+            });
+          } else {
+            for (const b of batch.coarseClusterBounds) {
+              const r = Math.max(b.radius * maxScale, 0.2);
+              if (r * 2 < minWebniteDiameter) continue;
+              _tmpCenter.set(b.cx, b.cy, b.cz).applyMatrix4(inst.matrixWorld);
+              if (
+                hasVol &&
+                (_tmpCenter.x + r < vMin[0] - pad ||
+                  _tmpCenter.x - r > vMax[0] + pad ||
+                  _tmpCenter.y + r < vMin[1] - pad ||
+                  _tmpCenter.y - r > vMax[1] + pad ||
+                  _tmpCenter.z + r < vMin[2] - pad ||
+                  _tmpCenter.z - r > vMax[2] + pad)
+              ) {
+                continue;
+              }
+              dynCandidates.push({
                 kind: 'sphere',
                 center: [_tmpCenter.x, _tmpCenter.y, _tmpCenter.z],
                 halfExtents: [r, r, r],
                 albedo: [ar, ag, ab],
                 emissive: em,
                 roughness: 0.75,
-              })
-            ) {
-              break;
+              });
             }
           }
         }
       }
+    }
+
+    // 3. Allocate proxy slots cleanly (preserving space for both static structures & nearby dynamic assets)
+    const needBudgetSplit = staticCandidates.length + dynCandidates.length > maxCount;
+    let staticLimit = staticCandidates.length;
+    let dynLimit = dynCandidates.length;
+    if (needBudgetSplit) {
+      const reservedDyn = Math.min(dynCandidates.length, Math.floor(maxCount * 0.35));
+      staticLimit = Math.min(staticCandidates.length, maxCount - reservedDyn);
+      dynLimit = Math.min(dynCandidates.length, maxCount - staticLimit);
+      if (hasVol && staticCandidates.length > staticLimit) {
+        staticCandidates.sort(
+          (a, b) =>
+            proxyPriorityScore(a, volCX, volCY, volCZ) -
+            proxyPriorityScore(b, volCX, volCY, volCZ)
+        );
+      }
+      if (hasVol && dynCandidates.length > dynLimit) {
+        dynCandidates.sort(
+          (a, b) =>
+            proxyPriorityScore(a, volCX, volCY, volCZ) -
+            proxyPriorityScore(b, volCX, volCY, volCZ)
+        );
+      }
+    }
+
+    this._staticCount = 0;
+    for (let i = 0; i < staticLimit; i++) {
+      if (!writeProxy(staticCandidates[i])) break;
+      this._staticCount++;
+    }
+
+    const dynStart = cursor;
+    for (let i = 0; i < dynLimit; i++) {
+      if (!writeProxy(dynCandidates[i])) break;
     }
 
     this._dynamicCount = cursor - dynStart;

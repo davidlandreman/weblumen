@@ -43,10 +43,10 @@ const SKY_KEYFRAMES: readonly SkyKeyframe[] = [
     sunAzim: 0.68,
     sunColor: new THREE.Color('#fff4e2'),
     sunIntensity: 2.35,
-    zenith: new THREE.Color('#2d66bd'),
-    horizon: new THREE.Color('#a6cce8'),
-    ground: new THREE.Color('#4d463c'),
-    skyIntensity: 0.82,
+    zenith: new THREE.Color('#4d82c8'),
+    horizon: new THREE.Color('#b6d6ee'),
+    ground: new THREE.Color('#5a5348'),
+    skyIntensity: 0.85,
   },
   {
     hour: 14.5,
@@ -54,10 +54,10 @@ const SKY_KEYFRAMES: readonly SkyKeyframe[] = [
     sunAzim: 1.52,
     sunColor: new THREE.Color('#fff2dc'),
     sunIntensity: 2.3,
-    zenith: new THREE.Color('#3068bf'),
-    horizon: new THREE.Color('#adcde8'),
-    ground: new THREE.Color('#4a4339'),
-    skyIntensity: 0.8,
+    zenith: new THREE.Color('#5085cb'),
+    horizon: new THREE.Color('#bdd8ee'),
+    ground: new THREE.Color('#564f45'),
+    skyIntensity: 0.84,
   },
   {
     hour: 18.2,
@@ -169,7 +169,7 @@ export class DynamicSkyUniforms {
   public evaluateSkyNode = (dir: any, includeSunDisk = false) => {
     const evalFn = Fn(([d]: [any]) => {
       const up = clamp(d.y, -1.0, 1.0);
-      const skyGrad = pow(clamp(up, 0.0, 1.0), float(0.55));
+      const skyGrad = pow(clamp(up, 0.0, 1.0), float(0.78));
       const upperSky = mix(this.uSkyHorizon, this.uSkyZenith, skyGrad);
       const lowerSky = mix(
         this.uSkyHorizon.mul(0.55),

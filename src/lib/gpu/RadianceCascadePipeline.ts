@@ -15,6 +15,7 @@ import {
   min,
   mix,
   select,
+  smoothstep,
   storage,
   uint,
   uniform,
@@ -136,6 +137,7 @@ export class RadianceCascadePipeline {
         const t = tStart.toVar();
         const hitRad = vec3(0.0).toVar();
         const trans = float(1.0).toVar();
+        const seenAir = float(cIdx === 0 ? 0.0 : 1.0).toVar();
 
         Loop({ start: uint(0), end: this.uMaxTraceSteps, type: 'uint', condition: '<' }, () => {
           If(t.greaterThanEqual(tEnd), () => {
@@ -157,7 +159,10 @@ export class RadianceCascadePipeline {
 
           const vIdx = sampleVoxelFlat(p);
           const dist = sdfRO.element(vIdx);
-          If(dist.lessThanEqual(hitEps), () => {
+          If(dist.greaterThan(hitEps.mul(0.85)), () => {
+            seenAir.assign(1.0);
+          });
+          If(dist.lessThanEqual(hitEps).and(seenAir.greaterThan(0.5)), () => {
             const vRad = radRO.element(vIdx);
             If(vRad.w.greaterThan(0.5), () => {
               hitRad.assign(vRad.xyz);
@@ -312,8 +317,9 @@ export class RadianceCascadePipeline {
       this.mergeComputes.push(mergeKernel);
     }
 
-    // --- Stage C: Bake Merged Cascade 0 -> L1 Spherical Harmonics + Sky Visibility (2 storage buffers) ---
+    // --- Stage C: Bake Merged Cascade 0 -> L1 Spherical Harmonics + Sky Visibility (3 storage buffers) ---
     const mergedRO = storage(this.cascadeMergedBuffer, 'vec4', RC3D_TOTAL_RAYS).toReadOnly();
+    const sdfBakeRO = storage(voxelSdfBuffer, 'float', VOXEL_TOTAL_COUNT).toReadOnly();
     const shRW = storage(this.rcShBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4);
     const c0 = RC3D_CASCADES[0];
     const c0Dirs = c0.octDim * c0.octDim;
@@ -323,6 +329,20 @@ export class RadianceCascadePipeline {
       If(probeIdx.greaterThanEqual(uint(RC3D_C0_PROBE_COUNT)), () => {
         return;
       });
+
+      const px = probeIdx.mod(uint(c0.probesX));
+      const py = probeIdx.div(uint(c0.probesX)).mod(uint(c0.probesY));
+      const pz = probeIdx.div(uint(c0.probesX * c0.probesY));
+      const probeUvw = vec3(
+        float(px).add(0.5).div(float(c0.probesX)),
+        float(py).add(0.5).div(float(c0.probesY)),
+        float(pz).add(0.5).div(float(c0.probesZ))
+      );
+      const probeWorldPos = u.uGridMin.add(probeUvw.mul(u.uGridSize));
+      const minVox = min(u.uVoxelSize.x, min(u.uVoxelSize.y, u.uVoxelSize.z));
+      const probeSdf = sdfBakeRO.element(sampleVoxelFlat(probeWorldPos));
+      // Probe exterior validity [0..1] stored in shX.w so composite excludes probes inside solid buildings
+      const probeValid = smoothstep(minVox.mul(0.05), minVox.mul(0.42), probeSdf);
 
       const sh0 = vec3(0.0).toVar();
       const shX = vec3(0.0).toVar();
@@ -345,11 +365,12 @@ export class RadianceCascadePipeline {
         const val = mergedRO.element(rayBase.add(dIdx));
         const rad = val.xyz;
 
-        // Cosine-weighted spherical harmonic projection (normalized for diffuse irradiance)
+        // Exact L1 spherical harmonic moment projection (|R1| <= R0 strictly by Cauchy-Schwarz
+        // for energy-conserving Sloan/Geomerics irradiance and contractive multi-bounce!)
         sh0.addAssign(rad.mul(invDirs));
-        shX.addAssign(rad.mul(dir.x).mul(invDirs).mul(1.5));
-        shY.addAssign(rad.mul(dir.y).mul(invDirs).mul(1.5));
-        shZ.addAssign(rad.mul(dir.z).mul(invDirs).mul(1.5));
+        shX.addAssign(rad.mul(dir.x).mul(invDirs));
+        shY.addAssign(rad.mul(dir.y).mul(invDirs));
+        shZ.addAssign(rad.mul(dir.z).mul(invDirs));
 
         // Upper-hemisphere sky visibility weighted by ray transmittance
         const upWeight = max(dir.y, float(0.0));
@@ -358,7 +379,7 @@ export class RadianceCascadePipeline {
 
       const outBase = probeIdx.mul(uint(4));
       shRW.element(outBase).assign(vec4(sh0, clamp(skyVis, 0.0, 1.0)));
-      shRW.element(outBase.add(uint(1))).assign(vec4(shX, float(0.0)));
+      shRW.element(outBase.add(uint(1))).assign(vec4(shX, probeValid));
       shRW.element(outBase.add(uint(2))).assign(vec4(shY, float(0.0)));
       shRW.element(outBase.add(uint(3))).assign(vec4(shZ, float(0.0)));
     })().compute(RC3D_C0_PROBE_COUNT);

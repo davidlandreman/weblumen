@@ -198,11 +198,13 @@ export const evaluateL1SHChannelTSL = Fn(([r0In, r1, n]: [any, any, any]) => {
   const r0 = max(r0In, float(0.0));
   const dotTerm = dot(r1, n);
   // Smooth clamped L1 irradiance: preserves strong directional color bounce without negative lobes
+  // or energy-violating overshoot (matches evaluateL1SHIrradianceCPU!)
   const r1Len = max(dot(r1, r1), float(1e-8)).sqrt();
   const ratio = clamp(r1Len.div(r0.add(1e-5)), 0.0, 1.0);
   const q = clamp(dotTerm.div(r1Len.add(1e-5)).mul(0.5).add(0.5), 0.0, 1.0);
   const p = float(1.0).add(ratio.mul(2.0));
   const a = float(1.0).sub(ratio).div(float(1.0).add(ratio));
   const nonNeg = r0.mul(a.add(float(1.0).sub(a).mul(p.add(1.0)).mul(q.pow(p))));
-  return max(float(0.0), nonNeg);
+  const linearCap = max(r0.add(dotTerm), float(0.0)).mul(1.35).add(r0.mul(0.2));
+  return max(float(0.0), nonNeg.min(linearCap));
 });

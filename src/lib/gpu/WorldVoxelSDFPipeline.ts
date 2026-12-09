@@ -509,7 +509,10 @@ export class WorldVoxelSDFPipeline {
       const prevR = evaluateL1SHChannelTSL(sh0.x, vec3(shX.x, shY.x, shZ.x), surfN);
       const prevG = evaluateL1SHChannelTSL(sh0.y, vec3(shX.y, shY.y, shZ.y), surfN);
       const prevB = evaluateL1SHChannelTSL(sh0.z, vec3(shX.z, shY.z, shZ.z), surfN);
-      const multiBounce = albedo.mul(vec3(prevR, prevG, prevB)).mul(u.uMultiBounceGain);
+      // Provably contractive energy-conserving multi-bounce feedback (zero runaway white-out!)
+      const safeAlbedo = min(albedo, vec3(0.82));
+      const safePrev = min(vec3(prevR, prevG, prevB), vec3(3.0));
+      const multiBounce = safeAlbedo.mul(safePrev).mul(u.uMultiBounceGain).mul(0.65);
 
       const totalRad = directSun.add(lightAccum).add(em).add(multiBounce);
       radRW3.element(idx).assign(vec4(totalRad, float(1.0)));

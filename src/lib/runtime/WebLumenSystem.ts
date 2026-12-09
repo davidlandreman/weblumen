@@ -15,6 +15,7 @@ import {
   type LumenStats,
   type LumenSunSkyState,
   type LumenVizMode,
+  type LumenVolumeBounds,
   type WebLumenOptions,
   type WebniteProxyProviderLike,
 } from '../types.js';
@@ -73,6 +74,7 @@ export class WebLumenSystem {
   private _worldVolumeDirty = true;
   private _worldDirtyCounter = 0;
   private _frameCounter = 0;
+  private _voxelUpdateInterval: number;
   private _sunSkyState: LumenSunSkyState;
 
   private readonly _renderSize = new THREE.Vector2();
@@ -94,6 +96,7 @@ export class WebLumenSystem {
     this._worldHeightY = options.worldHeightY ?? 18;
     this._renderMode = options.renderMode ?? 'hybrid';
     this._vizMode = options.visualizationMode ?? 'final';
+    this._voxelUpdateInterval = Math.max(1, Math.round(options.voxelUpdateInterval ?? 1));
 
     this.proxies = new ProxyRegistry();
     this.lights = new LightRegistry();
@@ -173,6 +176,27 @@ export class WebLumenSystem {
 
   public clearStaticProxies(): this {
     this.proxies.clearStaticProxies();
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  /** Replace a named static proxy group from a `THREE.Object3D` subtree without clearing other groups. */
+  public setStaticObjectGroup(key: string, root: THREE.Object3D, minExtent?: number): number {
+    const added = this.proxies.setStaticObjectGroup(key, root, minExtent);
+    this._worldVolumeDirty = true;
+    return added;
+  }
+
+  /** Replace a named group of manual static proxies without clearing other groups. */
+  public setStaticProxyGroup(key: string, proxies: readonly LumenProxy[]): this {
+    this.proxies.setStaticProxyGroup(key, proxies);
+    this._worldVolumeDirty = true;
+    return this;
+  }
+
+  /** Remove a named static proxy group. */
+  public removeStaticGroup(key: string): this {
+    this.proxies.removeStaticGroup(key);
     this._worldVolumeDirty = true;
     return this;
   }
@@ -367,7 +391,28 @@ export class WebLumenSystem {
 
     onProgress?.({ stage: 'render', completed: 0, total: 1 });
     if (typeof anyRenderer.compileAsync === 'function') {
-      await anyRenderer.compileAsync(this.scene, this.camera);
+      const scenePass = this._composite.scenePass;
+      const transparentPass = this._composite.transparentPass;
+      const webniteProviders = this.proxies.getAttachedWebniteProviders();
+      for (const provider of webniteProviders) {
+        provider.setPrewarmVisible?.(true);
+      }
+      try {
+        // Use PassNode.compileAsync to precompile every scene + 0-instance Webnite batch
+        // against the exact MRT render target (matching samples, formats, and MRT layout!)
+        if (typeof scenePass?.compileAsync === 'function') {
+          await scenePass.compileAsync(this.renderer);
+        } else {
+          await anyRenderer.compileAsync(this.scene, this.camera);
+        }
+        if (typeof transparentPass?.compileAsync === 'function') {
+          await transparentPass.compileAsync(this.renderer);
+        }
+      } finally {
+        for (const provider of webniteProviders) {
+          provider.setPrewarmVisible?.(false);
+        }
+      }
     }
     onProgress?.({ stage: 'render', completed: 1, total: 1 });
   }
@@ -411,6 +456,19 @@ export class WebLumenSystem {
     this._composite.uniforms.uTilesX.value = this._tiledLightPipeline.tilesX;
     this._composite.uniforms.uTilesY.value = this._tiledLightPipeline.tilesY;
 
+    // Sync scene.fog automatically so distant fogged geometry never glows through horizon fog
+    const fog = this.scene.fog;
+    if (fog instanceof THREE.Fog) {
+      this._composite.uniforms.uFogMode.value = 1;
+      this._composite.uniforms.uFogNear.value = fog.near;
+      this._composite.uniforms.uFogFar.value = fog.far;
+    } else if (fog instanceof THREE.FogExp2) {
+      this._composite.uniforms.uFogMode.value = 2;
+      this._composite.uniforms.uFogDensity.value = fog.density;
+    } else {
+      this._composite.uniforms.uFogMode.value = 0;
+    }
+
     if (this._renderMode === 'off') {
       this._frameCounter++;
       return;
@@ -418,15 +476,34 @@ export class WebLumenSystem {
 
     const computeQueue: any[] = [];
 
-    // 1. Update world-space Voxel/SDF volume when static/bounds dirty OR dynamic proxies exist
-    const needsVoxelUpdate =
-      this._worldVolumeDirty || this.proxies.isDirty || this.proxies.hasDynamicSources();
+    // 1. Update world-space Voxel/SDF volume when static/bounds dirty OR on dynamic refresh cadence
+    const forceVoxel = this._worldVolumeDirty || this.proxies.isDirty;
+    const dynamicVoxelDue =
+      this.proxies.hasDynamicSources() && this._frameCounter % this._voxelUpdateInterval === 0;
+    const needsVoxelUpdate = forceVoxel || dynamicVoxelDue;
 
     const wantsWorld = this._renderMode === 'hybrid' || this._renderMode === 'world-only';
-    const shouldRefreshRC = this._frameCounter % q.rcUpdateInterval === 0 || this._worldVolumeDirty;
+    const shouldRefreshRC = this._frameCounter % q.rcUpdateInterval === 0 || forceVoxel;
 
     if (wantsWorld && needsVoxelUpdate && shouldRefreshRC) {
-      this.proxies.syncToGPU(this._worldVolumeDirty);
+      const volumeBounds: LumenVolumeBounds = {
+        min: [
+          this._worldCenter[0] - this._worldHalfExtentXZ,
+          this._worldCenter[1] - this._worldHeightY * 0.5,
+          this._worldCenter[2] - this._worldHalfExtentXZ,
+        ],
+        max: [
+          this._worldCenter[0] + this._worldHalfExtentXZ,
+          this._worldCenter[1] + this._worldHeightY * 0.5,
+          this._worldCenter[2] + this._worldHalfExtentXZ,
+        ],
+        voxelSize: [
+          (this._worldHalfExtentXZ * 2) / VOXEL_DIM_X,
+          this._worldHeightY / VOXEL_DIM_Y,
+          (this._worldHalfExtentXZ * 2) / VOXEL_DIM_Z,
+        ],
+      };
+      this.proxies.syncToGPU(this._worldVolumeDirty, volumeBounds);
       this._worldPipeline.uniforms.uProxyCount.value = this.proxies.activeCount;
       computeQueue.push(
         this._worldPipeline.voxelizeCompute,

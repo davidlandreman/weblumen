@@ -11,6 +11,7 @@ import {
   dFdy,
   diffuseColor,
   dot,
+  exp,
   float,
   floor,
   fract,
@@ -85,6 +86,7 @@ export const LUMEN_VIZ_MODE_TO_INT: Record<LumenVizMode, number> = {
 
 export interface HybridCompositeHandle {
   readonly scenePass: any;
+  readonly transparentPass: any;
   readonly outputNode: any;
   readonly bloomNode: any;
   readonly uniforms: {
@@ -108,6 +110,10 @@ export interface HybridCompositeHandle {
     readonly uWorldReflSteps: any;
     readonly uDirectShadowSteps: any;
     readonly uFrameIndex: any;
+    readonly uFogMode: any;
+    readonly uFogNear: any;
+    readonly uFogFar: any;
+    readonly uFogDensity: any;
   };
 }
 
@@ -140,6 +146,9 @@ export function buildHybridCompositeGraph(
   bloomStrength = 0.22
 ): HybridCompositeHandle {
   const scenePass = pass(scene, camera);
+  // Render strictly opaque geometry into the 4-attachment G-buffer MRT so transparent overlays,
+  // glass, leaves, and grid lines never clobber opaque albedo/normal/roughness/velocity buffers!
+  scenePass.transparent = false;
   scenePass.setMRT(
     mrt({
       output,
@@ -149,11 +158,39 @@ export function buildHybridCompositeGraph(
     })
   );
 
+  // Dedicated transparent overlay pass sharing the exact opaque depth buffer (zero extra depth pass)
+  const transparentPass = pass(scene, camera, {
+    depthTexture: scenePass.renderTarget.depthTexture,
+  } as any);
+  transparentPass.opaque = false;
+  transparentPass.transparent = true;
+  transparentPass.autoClearDepth = false;
+  transparentPass.autoClearStencil = false;
+  transparentPass.autoClearColor = true;
+
+  const tmpClearColor = new THREE.Color();
+  const origTransparentUpdateBefore = transparentPass.updateBefore.bind(transparentPass);
+  transparentPass.updateBefore = (frame: any) => {
+    const renderer = frame.renderer;
+    const prevBg = scene.background;
+    renderer.getClearColor(tmpClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
+    scene.background = null;
+    renderer.setClearColor(0x000000, 0);
+    try {
+      return origTransparentUpdateBefore(frame);
+    } finally {
+      scene.background = prevBg;
+      renderer.setClearColor(tmpClearColor, prevClearAlpha);
+    }
+  };
+
   const beautyTex = scenePass.getTextureNode('output');
   const albedoMetalTex = scenePass.getTextureNode('albedoMetal');
   const normalRoughTex = scenePass.getTextureNode('normalRough');
   const velocityTex = scenePass.getTextureNode('velocity');
   const depthTex = scenePass.getTextureNode('depth');
+  const transparentTex = transparentPass.getTextureNode('output');
 
   // 6 read-only storage buffers (comfortably <= WebGPU's 8-storage-buffer-per-stage limit!)
   const rcShRO = storage(buffers.rcShBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4).toReadOnly();
@@ -192,6 +229,10 @@ export function buildHybridCompositeGraph(
     uWorldReflSteps: uniform(18, 'uint'),
     uDirectShadowSteps: uniform(8, 'uint'),
     uFrameIndex: uniform(0, 'uint'),
+    uFogMode: uniform(0, 'uint'),
+    uFogNear: uniform(260.0),
+    uFogFar: uniform(780.0),
+    uFogDensity: uniform(0.0),
   };
 
   const u = worldUniforms;
@@ -301,8 +342,10 @@ export function buildHybridCompositeGraph(
     return rcShRO.element(pIdx.mul(uint(4)).add(uint(slot)));
   };
 
-  // Helper: trilinearly sample Cascade 0 L1 SH slot (0..3) at continuous world position
-  const sampleTrilinearSh = (wp: any, slot: number) => {
+  // Helper: visibility-weighted trilinear sample of Cascade 0 L1 SH (all 4 slots together),
+  // automatically excluding probes trapped inside solid buildings (`probeValid` in shX.w)
+  // so exterior walls never suffer dark probe-inside-geometry leaking!
+  const sampleWeightedShAll = (wp: any) => {
     const uvw: any = clamp(wp.sub(u.uGridMin).mul(u.uInvGridSize), vec3(0.0), vec3(1.0));
     const fx = uvw.x.mul(float(c0.probesX)).sub(0.5);
     const fy = uvw.y.mul(float(c0.probesY)).sub(0.5);
@@ -313,21 +356,46 @@ export function buildHybridCompositeGraph(
     const tx = clamp(fract(fx), 0.0, 1.0);
     const ty = clamp(fract(fy), 0.0, 1.0);
     const tz = clamp(fract(fz), 0.0, 1.0);
+    const ox = float(1.0).sub(tx);
+    const oy = float(1.0).sub(ty);
+    const oz = float(1.0).sub(tz);
 
-    const s000 = fetchSh(ix, iy, iz, slot);
-    const s100 = fetchSh(ix.add(int(1)), iy, iz, slot);
-    const s010 = fetchSh(ix, iy.add(int(1)), iz, slot);
-    const s110 = fetchSh(ix.add(int(1)), iy.add(int(1)), iz, slot);
-    const s001 = fetchSh(ix, iy, iz.add(int(1)), slot);
-    const s101 = fetchSh(ix.add(int(1)), iy, iz.add(int(1)), slot);
-    const s011 = fetchSh(ix, iy.add(int(1)), iz.add(int(1)), slot);
-    const s111 = fetchSh(ix.add(int(1)), iy.add(int(1)), iz.add(int(1)), slot);
+    const sh0Sum = vec4(0.0).toVar();
+    const shXSum = vec3(0.0).toVar();
+    const shYSum = vec3(0.0).toVar();
+    const shZSum = vec3(0.0).toVar();
+    const wSum = float(1e-5).toVar();
 
-    const x00 = mix(s000, s100, tx);
-    const x10 = mix(s010, s110, tx);
-    const x01 = mix(s001, s101, tx);
-    const x11 = mix(s011, s111, tx);
-    return mix(mix(x00, x10, ty), mix(x01, x11, ty), tz);
+    const corners: Array<[any, any, any, any]> = [
+      [ix, iy, iz, ox.mul(oy).mul(oz)],
+      [ix.add(int(1)), iy, iz, tx.mul(oy).mul(oz)],
+      [ix, iy.add(int(1)), iz, ox.mul(ty).mul(oz)],
+      [ix.add(int(1)), iy.add(int(1)), iz, tx.mul(ty).mul(oz)],
+      [ix, iy, iz.add(int(1)), ox.mul(oy).mul(tz)],
+      [ix.add(int(1)), iy, iz.add(int(1)), tx.mul(oy).mul(tz)],
+      [ix, iy.add(int(1)), iz.add(int(1)), ox.mul(ty).mul(tz)],
+      [ix.add(int(1)), iy.add(int(1)), iz.add(int(1)), tx.mul(ty).mul(tz)],
+    ];
+
+    for (let c = 0; c < 8; c++) {
+      const [cx, cy, cz, triW] = corners[c];
+      const s1 = fetchSh(cx, cy, cz, 1);
+      const validW = mix(float(0.015), float(1.0), clamp(s1.w, 0.0, 1.0));
+      const w = triW.mul(validW);
+      sh0Sum.addAssign(fetchSh(cx, cy, cz, 0).mul(w));
+      shXSum.addAssign(s1.xyz.mul(w));
+      shYSum.addAssign(fetchSh(cx, cy, cz, 2).xyz.mul(w));
+      shZSum.addAssign(fetchSh(cx, cy, cz, 3).xyz.mul(w));
+      wSum.addAssign(w);
+    }
+
+    const invW = float(1.0).div(wSum);
+    return {
+      sh0v: sh0Sum.mul(invW),
+      shXv: shXSum.mul(invW),
+      shYv: shYSum.mul(invW),
+      shZv: shZSum.mul(invW),
+    };
   };
 
   // Helper: Band-free continuous normalized-segment 3D SDF cone shadow from `origin` to `light`
@@ -484,20 +552,52 @@ export function buildHybridCompositeGraph(
       const nr = normalRoughTex.sample(uvCoord);
       const vel = velocityTex.sample(uvCoord).xy;
 
-      const albedo = am.rgb;
-      const metal = clamp(am.a, 0.0, 1.0);
-      const rawRough = clamp(nr.a, 0.04, 1.0);
-      // Specular AA: widen roughness strictly on sharp 1px edges/creases (0 impact on flat surfaces)
-      const rough = sqrt(
-        clamp(rawRough.mul(rawRough).add(min(normalVar.mul(0.45), float(0.28))), 0.002, 1.0)
-      );
-      const viewN = normalize(nr.xyz);
+      // Three.js PBR materials always write Roughness >= 0.045 and a unit view normal.
+      // Unlit materials (MeshBasicMaterial, LineBasicMaterial / GridHelper, overlays, heatmaps)
+      // leave Roughness = 0.0 (or zero normal) -> pass beauty through cleanly with zero NaN/SSR!
+      const nLenSq = dot(nr.xyz, nr.xyz);
+      const isUnlit = nLenSq.lessThan(1e-4).or(nr.a.lessThan(0.01));
 
-      const viewPos = getViewPosition(uvCoord, depth, uniforms.uProjMatrixInv);
-      const worldPos = uniforms.uCameraWorldMatrix.mul(vec4(viewPos, float(1.0))).xyz;
-      const worldN = normalize(uniforms.uCameraWorldMatrix.mul(vec4(viewN, float(0.0))).xyz);
-      const viewDirW = normalize(uniforms.uCameraPos.sub(worldPos));
-      const viewDirV = normalize(viewPos.negate());
+      If(isUnlit, () => {
+        const vizU = uniforms.uVizMode;
+        If(vizU.equal(uint(0)).or(vizU.equal(uint(1))), () => {
+          outColor.assign(beauty.rgb);
+        }).ElseIf(vizU.equal(uint(8)), () => {
+          outColor.assign(vec3(abs(vel.x).mul(18.0), abs(vel.y).mul(18.0), float(0.08)));
+        }).Else(() => {
+          outColor.assign(vec3(0.0));
+        });
+      }).Else(() => {
+        const albedo = am.rgb;
+        const metal = clamp(am.a, 0.0, 1.0);
+        const rawRough = clamp(nr.a, 0.04, 1.0);
+        // Specular AA: widen roughness strictly on sharp 1px edges/creases (0 impact on flat surfaces)
+        const rough = sqrt(
+          clamp(rawRough.mul(rawRough).add(min(normalVar.mul(0.45), float(0.28))), 0.002, 1.0)
+        );
+        const viewN = normalize(nr.xyz);
+
+        const viewPos = getViewPosition(uvCoord, depth, uniforms.uProjMatrixInv);
+        const worldPos = uniforms.uCameraWorldMatrix.mul(vec4(viewPos, float(1.0))).xyz;
+        const worldN = normalize(uniforms.uCameraWorldMatrix.mul(vec4(viewN, float(0.0))).xyz);
+        const viewDirW = normalize(uniforms.uCameraPos.sub(worldPos));
+        const viewDirV = normalize(viewPos.negate());
+
+        // Match Three.js scene.fog attenuation so distant fogged objects never glow through fog
+        const viewDistFog = length(viewPos);
+        const linFog = clamp(
+          viewDistFog.sub(uniforms.uFogNear).div(max(uniforms.uFogFar.sub(uniforms.uFogNear), float(0.001))),
+          0.0,
+          1.0
+        );
+        const dFog = uniforms.uFogDensity.mul(viewDistFog);
+        const expFog = float(1.0).sub(exp(dFog.mul(dFog).negate()));
+        const fogFactor = select(
+          uniforms.uFogMode.equal(uint(1)),
+          linFog,
+          select(uniforms.uFogMode.equal(uint(2)), expFog, float(0.0))
+        );
+        const fogTrans = float(1.0).sub(fogFactor);
 
       const mode = uniforms.uRenderMode;
       const useWorld = mode.equal(uint(0)).or(mode.equal(uint(2)));
@@ -512,16 +612,14 @@ export function buildHybridCompositeGraph(
       const skyVisibility = float(1.0).toVar();
 
       If(useWorld, () => {
-        const sh0v = sampleTrilinearSh(biasedWorldPos, 0);
-        const shXv = sampleTrilinearSh(biasedWorldPos, 1).xyz;
-        const shYv = sampleTrilinearSh(biasedWorldPos, 2).xyz;
-        const shZv = sampleTrilinearSh(biasedWorldPos, 3).xyz;
+        const { sh0v, shXv, shYv, shZv } = sampleWeightedShAll(biasedWorldPos);
 
         const rIr = evaluateL1SHChannelTSL(sh0v.x, vec3(shXv.x, shYv.x, shZv.x), worldN);
         const gIr = evaluateL1SHChannelTSL(sh0v.y, vec3(shXv.y, shYv.y, shZv.y), worldN);
         const bIr = evaluateL1SHChannelTSL(sh0v.z, vec3(shXv.z, shYv.z, shZv.z), worldN);
 
-        // Smooth fade to dynamic sky outside the world volume box
+        // Smooth fade to open-sky hemisphere irradiance outside the world volume box
+        // (averages horizon + zenith so shadows stay natural airy daylight instead of cobalt blue!)
         const uvwCheck = worldPos.sub(u.uGridMin).mul(u.uInvGridSize);
         const edgeDist = min(
           min(uvwCheck.x, float(1.0).sub(uvwCheck.x)),
@@ -530,8 +628,13 @@ export function buildHybridCompositeGraph(
             min(uvwCheck.z, float(1.0).sub(uvwCheck.z))
           )
         );
-        const insideWeight = smoothstep(0.0, 0.08, edgeDist);
-        const fallbackSky = sky.evaluateSkyNode(worldN, false).mul(0.45);
+        const insideWeight = smoothstep(0.0, 0.14, edgeDist);
+        const horizDir = normalize(vec3(worldN.x, float(0.18), worldN.z));
+        const fallbackSky = mix(
+          sky.evaluateSkyNode(horizDir, false),
+          sky.evaluateSkyNode(vec3(0.0, 1.0, 0.0), false),
+          float(0.32)
+        ).mul(0.82);
 
         rcIrradiance.assign(mix(fallbackSky, vec3(rIr, gIr, bIr), insideWeight));
         skyVisibility.assign(mix(float(1.0), sh0v.w, insideWeight));
@@ -862,17 +965,19 @@ export function buildHybridCompositeGraph(
         )
       );
 
-      // Apply subtle contact AO to base direct beauty only in near-field crevices
+      // Apply subtle contact AO to base direct beauty only in near-field crevices (faded by fog)
+      const effectiveSsAo = mix(float(1.0), ssAo, fogTrans);
       const directGrounded = select(
         useScreen,
-        beauty.rgb.mul(mix(float(1.0), ssAo, float(0.42))),
+        beauty.rgb.mul(mix(float(1.0), effectiveSsAo, float(0.42))),
         beauty.rgb
       );
 
+      const addedLighting = tiledDirect.add(indirectDiffuse).add(reflRadiance).mul(fogTrans);
       const finalHybrid = select(
         isOff,
         beauty.rgb,
-        directGrounded.add(tiledDirect).add(indirectDiffuse).add(reflRadiance)
+        directGrounded.add(addedLighting)
       );
 
       // --- 6. Lumen Inspector Debug Visualization Switch ---
@@ -899,9 +1004,20 @@ export function buildHybridCompositeGraph(
       }).ElseIf(viz.equal(uint(8)), () => {
         outColor.assign(vec3(abs(vel.x).mul(18.0), abs(vel.y).mul(18.0), float(0.08)));
       });
+      });
     });
 
-    return vec4(max(outColor, vec3(0.0)), float(1.0));
+    // Composite depth-tested transparent layer (glass, leaves, grid, overlays) over final/direct views
+    const trans = transparentTex.sample(uvCoord);
+    const showTrans = uniforms.uVizMode.equal(uint(0)).or(uniforms.uVizMode.equal(uint(1)));
+    const transAlpha = clamp(trans.a, 0.0, 1.0);
+    const composited = select(
+      showTrans,
+      outColor.mul(float(1.0).sub(transAlpha)).add(trans.rgb),
+      outColor
+    );
+
+    return vec4(max(composited, vec3(0.0)), float(1.0));
   })();
 
   // Subtle HDR bloom gated to genuine HDR emissives (threshold 1.35 prevents sunlit plaster glow)
@@ -916,6 +1032,7 @@ export function buildHybridCompositeGraph(
 
   return {
     scenePass,
+    transparentPass,
     outputNode: finalOutput,
     bloomNode,
     uniforms,
