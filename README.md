@@ -6,6 +6,18 @@ Designed as the scene-wide lighting companion to [**`webnite`**](https://github.
 
 ---
 
+## WebGPU Demo Showcase
+
+![WebLumen Neon Courtyard — Real-Time 3D Radiance Cascades Night GI](docs/images/03-night-neon-hybrid.png)
+***Neon Courtyard** at night (60 FPS in Chrome WebGPU): 4-cascade 3D Radiance Cascades GI, 25 dynamic tiled lights with continuous 3D SDF soft shadows, emissive window bounce, and hybrid reflections.*
+
+| Midday Sunlit Multi-Bounce GI | Golden Hour Sunset Bounce | Wet Street Hybrid Reflections |
+| :---: | :---: | :---: |
+| ![Midday Hybrid GI](docs/images/01-midday-hybrid.png) | ![Sunset Golden Hour](docs/images/02-sunset-golden.png) | ![Night Water Reflections](docs/images/04-night-water-reflections.png) |
+| *Direct sunlight + red arcade color bleeding at 60 FPS* | *Dynamic time-of-day sky & warm bounce lighting* | *Screen-space + World-SDF fallback reflections at night* |
+
+---
+
 ## Core Capabilities
 
 - **World-Space 3D Proxy Voxelizer & Exact 3-Axis 3D SDF (`WorldVoxelSDFPipeline`)**:
