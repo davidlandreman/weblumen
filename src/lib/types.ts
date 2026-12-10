@@ -16,7 +16,7 @@ export const MAX_LUMEN_LIGHTS = 512;
 export const MAX_LIGHTS_PER_TILE = 32;
 
 /** Maximum scene geometry proxies (OBBs / spheres) voxelized into the 3D SDF volume. */
-export const MAX_LUMEN_PROXIES = 512;
+export const MAX_LUMEN_PROXIES = 1024;
 
 /** Maximum screen tile grid capacity (supports up to 4096x2160 at 16x16 tiles). */
 export const MAX_SCREEN_TILES_X = 256;

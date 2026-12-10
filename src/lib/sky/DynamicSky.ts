@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Fn, clamp, dot, float, max, mix, pow, smoothstep, uniform, vec3 } from 'three/tsl';
+import { Fn, clamp, cos, dot, float, max, mix, pow, sin, smoothstep, uniform, vec3 } from 'three/tsl';
 import type { LumenSunSkyState } from '../types.js';
 
 interface SkyKeyframe {
@@ -41,23 +41,34 @@ const SKY_KEYFRAMES: readonly SkyKeyframe[] = [
     hour: 10.5,
     sunElev: 0.88,
     sunAzim: 0.68,
-    sunColor: new THREE.Color('#fff4e2'),
-    sunIntensity: 2.35,
-    zenith: new THREE.Color('#4d82c8'),
-    horizon: new THREE.Color('#b6d6ee'),
-    ground: new THREE.Color('#5a5348'),
-    skyIntensity: 0.85,
+    sunColor: new THREE.Color('#fff5e3'),
+    sunIntensity: 3.15,
+    zenith: new THREE.Color('#2560bd'),
+    horizon: new THREE.Color('#9bc4e8'),
+    ground: new THREE.Color('#6d6253'),
+    skyIntensity: 0.6,
+  },
+  {
+    hour: 12.5,
+    sunElev: 1.04,
+    sunAzim: 1.12,
+    sunColor: new THREE.Color('#fff8ec'),
+    sunIntensity: 3.45,
+    zenith: new THREE.Color('#1e58b8'),
+    horizon: new THREE.Color('#92bee6'),
+    ground: new THREE.Color('#736756'),
+    skyIntensity: 0.56,
   },
   {
     hour: 14.5,
-    sunElev: 0.82,
-    sunAzim: 1.52,
-    sunColor: new THREE.Color('#fff2dc'),
-    sunIntensity: 2.3,
-    zenith: new THREE.Color('#5085cb'),
-    horizon: new THREE.Color('#bdd8ee'),
-    ground: new THREE.Color('#564f45'),
-    skyIntensity: 0.84,
+    sunElev: 0.84,
+    sunAzim: 1.54,
+    sunColor: new THREE.Color('#fff1da'),
+    sunIntensity: 3.05,
+    zenith: new THREE.Color('#2963bc'),
+    horizon: new THREE.Color('#a4c8e8'),
+    ground: new THREE.Color('#6a5e4f'),
+    skyIntensity: 0.62,
   },
   {
     hour: 18.2,
@@ -169,23 +180,42 @@ export class DynamicSkyUniforms {
   public evaluateSkyNode = (dir: any, includeSunDisk = false) => {
     const evalFn = Fn(([d]: [any]) => {
       const up = clamp(d.y, -1.0, 1.0);
-      const skyGrad = pow(clamp(up, 0.0, 1.0), float(0.78));
+      // Physical Rayleigh airmass gradient brings rich azure zenith lower toward the skyline
+      const skyGrad = pow(clamp(up, 0.0, 1.0), float(0.62));
       const upperSky = mix(this.uSkyHorizon, this.uSkyZenith, skyGrad);
       const lowerSky = mix(
-        this.uSkyHorizon.mul(0.55),
+        this.uSkyHorizon.mul(0.5),
         this.uGroundColor,
         smoothstep(0.0, 0.35, up.negate())
       );
       const base = mix(lowerSky, upperSky, smoothstep(-0.04, 0.04, up));
 
-      // Mie forward scattering halo around sun (warm glow at sunset, subtle at noon/night)
+      // Mie forward scattering halo around sun (warm glow at sunset, crisp aura at noon)
       const sunCos = max(dot(d, this.uSunDir), float(0.0));
-      const halo = pow(sunCos, float(12.0)).mul(0.28).mul(this.uSunIntensity.mul(0.45));
+      const halo = pow(sunCos, float(10.0)).mul(0.24).mul(this.uSunIntensity.mul(0.38));
       const sunTerm = includeSunDisk
-        ? halo.add(pow(sunCos, float(240.0)).mul(this.uSunIntensity).mul(2.2))
+        ? halo.add(pow(sunCos, float(260.0)).mul(this.uSunIntensity).mul(1.8))
         : halo;
 
-      return base.mul(this.uSkyIntensity).add(this.uSunColor.mul(sunTerm));
+      const skyRad = base.mul(this.uSkyIntensity).add(this.uSunColor.mul(sunTerm));
+      if (!includeSunDisk) {
+        return skyRad;
+      }
+
+      // Delicate high-altitude sunlit cirrus wisps on the background sky dome during daylight
+      const dayMask = smoothstep(0.45, 1.6, this.uSunIntensity);
+      const elevFade = smoothstep(0.05, 0.28, up).mul(smoothstep(0.98, 0.55, up));
+      const domeScale = float(1.0).div(max(up, float(0.08)).add(0.16));
+      const cx = d.x.mul(domeScale);
+      const cz = d.z.mul(domeScale);
+      const warp = sin(cx.mul(0.65).add(cz.mul(0.42))).mul(0.55);
+      const w1 = sin(cx.mul(1.15).add(warp).add(cz.mul(0.25))).mul(
+        cos(cz.mul(0.85).sub(cx.mul(0.35)))
+      );
+      const w2 = sin(cx.mul(2.4).sub(cz.mul(1.55)).add(warp.mul(1.4))).mul(0.5);
+      const cirrus = smoothstep(0.22, 0.82, w1.mul(0.65).add(w2.mul(0.35)).add(0.35));
+      const cirrusCol = mix(this.uSkyHorizon, this.uSunColor, float(0.65));
+      return skyRad.add(cirrusCol.mul(cirrus).mul(elevFade).mul(dayMask).mul(0.22));
     });
     return evalFn(dir);
   };

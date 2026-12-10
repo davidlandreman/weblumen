@@ -93,6 +93,7 @@ export interface HybridCompositeHandle {
     readonly uProjMatrix: any;
     readonly uProjMatrixInv: any;
     readonly uCameraWorldMatrix: any;
+    readonly uCameraViewMatrix: any;
     readonly uCameraPos: any;
     readonly uProjScaleX: any;
     readonly uTilesX: any;
@@ -212,6 +213,7 @@ export function buildHybridCompositeGraph(
     uProjMatrix: uniform(new THREE.Matrix4()),
     uProjMatrixInv: uniform(new THREE.Matrix4()),
     uCameraWorldMatrix: uniform(new THREE.Matrix4()),
+    uCameraViewMatrix: uniform(new THREE.Matrix4()),
     uCameraPos: uniform(new THREE.Vector3()),
     uProjScaleX: uniform(1.5),
     uTilesX: uniform(80, 'uint'),
@@ -628,33 +630,65 @@ export function buildHybridCompositeGraph(
             min(uvwCheck.z, float(1.0).sub(uvwCheck.z))
           )
         );
-        const insideWeight = smoothstep(0.0, 0.14, edgeDist);
-        const horizDir = normalize(vec3(worldN.x, float(0.18), worldN.z));
+        const insideWeight = smoothstep(0.0, 0.24, edgeDist);
+        const horizDir = normalize(vec3(worldN.x, float(0.22), worldN.z));
         const fallbackSky = mix(
           sky.evaluateSkyNode(horizDir, false),
           sky.evaluateSkyNode(vec3(0.0, 1.0, 0.0), false),
-          float(0.32)
-        ).mul(0.82);
+          float(0.44)
+        ).mul(0.74);
 
         rcIrradiance.assign(mix(fallbackSky, vec3(rIr, gIr, bIr), insideWeight));
         skyVisibility.assign(mix(float(1.0), sh0v.w, insideWeight));
       });
 
-      // --- 2. Near-Field Screen-Space AO + Contact 1-Bounce GI (< 2.5 m) ---
+      // --- 2. Dual-Scale Screen-Space AO (Tight 0.42m Contact + 2.6m Crevice) + Contact Shadows + 1-Bounce GI ---
       const ssAo = float(1.0).toVar();
       const ssGi = vec3(0.0).toVar();
+      const contactShadow = float(1.0).toVar();
 
       If(useScreen.and(uniforms.uScreenSpaceStrength.greaterThan(0.001)), () => {
+        const projScale = uniforms.uProjScaleX; // 1 / tan(fovX/2)
+        const invDepthV = float(1.0).div(max(viewPos.z.negate(), float(0.5)));
+
+        // 2a. Tight Contact AO (0.42 m world radius): grounds curbs, car tires, window trims & brackets
+        const tightOcc = float(0.0).toVar();
+        const tightWeightSum = float(0.001).toVar();
+        const tightRadiusWorld = float(0.42);
+        const tightUvRadius = clamp(tightRadiusWorld.mul(projScale).mul(invDepthV), 0.0025, 0.022);
+
+        Loop(5, ({ i }) => {
+          const fi = float(i);
+          const angle = fi.add(ign.mul(1.7)).div(float(5.0)).mul(6.2831853);
+          const radial = fi.add(0.45).div(float(5.0));
+          const sampleUv = uvCoord.add(vec2(cos(angle), sin(angle)).mul(tightUvRadius).mul(radial));
+          const inScreen = sampleUv.x
+            .greaterThan(0.002)
+            .and(sampleUv.x.lessThan(0.998))
+            .and(sampleUv.y.greaterThan(0.002))
+            .and(sampleUv.y.lessThan(0.998));
+          If(inScreen, () => {
+            const sDepth = depthTex.sample(sampleUv).r;
+            If(sDepth.lessThan(0.9999), () => {
+              const sViewPos = getViewPosition(sampleUv, sDepth, uniforms.uProjMatrixInv);
+              const diff = sViewPos.sub(viewPos);
+              const dist = length(diff);
+              const rangeAtten = float(1.0).sub(clamp(dist.div(tightRadiusWorld), 0.0, 1.0));
+              If(dist.greaterThan(0.015).and(rangeAtten.greaterThan(0.0)), () => {
+                const nds = max(dot(viewN, diff.div(dist)).sub(0.14), float(0.0));
+                tightOcc.addAssign(nds.mul(rangeAtten));
+              });
+            });
+            tightWeightSum.addAssign(1.0);
+          });
+        });
+
+        // 2b. Medium Architectural Crevice AO (2.6 m radius) + 1-Bounce Screen-Space GI
         const occAccum = float(0.0).toVar();
         const giAccum = vec3(0.0).toVar();
         const sampleWeightSum = float(0.001).toVar();
-        const ssRadiusWorld = float(2.2);
-        const projScale = uniforms.uProjScaleX; // 1 / tan(fovX/2)
-        const baseUvRadius = clamp(
-          ssRadiusWorld.mul(projScale).div(max(viewPos.z.negate(), float(0.5))),
-          0.006,
-          0.075
-        );
+        const ssRadiusWorld = float(2.6);
+        const baseUvRadius = clamp(ssRadiusWorld.mul(projScale).mul(invDepthV), 0.006, 0.075);
 
         Loop({ start: uint(0), end: uniforms.uSsSteps, type: 'uint', condition: '<' }, ({ i }) => {
           const fi = float(i);
@@ -691,9 +725,53 @@ export function buildHybridCompositeGraph(
           });
         });
 
-        const rawOcc = clamp(occAccum.div(sampleWeightSum).mul(1.85), 0.0, 0.92);
-        ssAo.assign(float(1.0).sub(rawOcc.mul(uniforms.uScreenSpaceStrength)));
+        const rawTight = clamp(tightOcc.div(tightWeightSum).mul(2.15), 0.0, 0.8);
+        const rawWide = clamp(occAccum.div(sampleWeightSum).mul(1.85), 0.0, 0.9);
+        const tightAo = float(1.0).sub(rawTight.mul(uniforms.uScreenSpaceStrength).mul(0.85));
+        const wideAo = float(1.0).sub(rawWide.mul(uniforms.uScreenSpaceStrength));
+        ssAo.assign(clamp(tightAo.mul(wideAo), 0.14, 1.0));
         ssGi.assign(giAccum.div(sampleWeightSum).mul(uniforms.uScreenSpaceStrength));
+
+        // 2c. Screen-Space Sun Contact Shadows (short 7-step depth raymarch toward sun)
+        //     Captures crisp 5cm-1.15m shadows on window reveals, cornices, curbs & car undersides!
+        const sunNdl = dot(worldN, sky.uSunDir);
+        const wantsContact = sky.uSunIntensity
+          .greaterThan(0.25)
+          .and(sunNdl.greaterThan(0.04))
+          .and(viewDistFog.lessThan(95.0));
+        If(wantsContact, () => {
+          const sunDirV = normalize(uniforms.uCameraViewMatrix.mul(vec4(sky.uSunDir, float(0.0))).xyz);
+          const rayStartV = viewPos.add(viewN.mul(0.028));
+          const maxContactHit = float(0.0).toVar();
+          Loop(7, ({ i }) => {
+            const frac = float(i).add(0.35).add(ign.mul(0.55)).div(float(7.0));
+            const t = float(0.045).add(frac.mul(frac).mul(1.12));
+            const pView = rayStartV.add(sunDirV.mul(t));
+            const pUv = getScreenPosition(pView, uniforms.uProjMatrix);
+            const inBounds = pUv.x
+              .greaterThan(0.002)
+              .and(pUv.x.lessThan(0.998))
+              .and(pUv.y.greaterThan(0.002))
+              .and(pUv.y.lessThan(0.998));
+            If(inBounds, () => {
+              const sDepth = depthTex.sample(pUv).r;
+              If(sDepth.lessThan(0.9999), () => {
+                const hitView = getViewPosition(pUv, sDepth, uniforms.uProjMatrixInv);
+                const zDiff = hitView.z.sub(pView.z);
+                const thickness = max(float(0.16), t.mul(0.62));
+                const hitWeight = smoothstep(0.022, 0.065, zDiff).mul(
+                  smoothstep(thickness, thickness.mul(0.45), zDiff)
+                );
+                const endFade = float(1.0).sub(frac.mul(0.4));
+                maxContactHit.assign(max(maxContactHit, hitWeight.mul(endFade)));
+              });
+            });
+          });
+          const distFade = smoothstep(95.0, 32.0, viewDistFog);
+          const grazingFade = smoothstep(0.04, 0.22, sunNdl);
+          const shadowStrength = maxContactHit.mul(distFade).mul(grazingFade).mul(0.68);
+          contactShadow.assign(float(1.0).sub(shadowStrength));
+        });
       });
 
       // --- 3. Hybrid Glossy Reflections (SSR -> World 3D SDF Trace -> Dynamic Sky) ---
@@ -965,19 +1043,38 @@ export function buildHybridCompositeGraph(
         )
       );
 
-      // Apply subtle contact AO to base direct beauty only in near-field crevices (faded by fog)
+      // Apply dual-scale crevice AO + sun contact shadows to direct beauty (faded cleanly by fog)
       const effectiveSsAo = mix(float(1.0), ssAo, fogTrans);
+      const effectiveContact = mix(float(1.0), contactShadow, fogTrans);
       const directGrounded = select(
         useScreen,
-        beauty.rgb.mul(mix(float(1.0), effectiveSsAo, float(0.42))),
+        beauty.rgb.mul(mix(float(1.0), effectiveSsAo, float(0.5))).mul(effectiveContact),
         beauty.rgb
       );
 
       const addedLighting = tiledDirect.add(indirectDiffuse).add(reflRadiance).mul(fogTrans);
+      const litColor = directGrounded.add(addedLighting);
+
+      // Subtle height- & distance-based Rayleigh atmospheric aerial perspective
+      // (adds crisp photographic depth across multi-block vistas without washing out foreground!)
+      const aerialDist = smoothstep(85.0, 480.0, viewDistFog);
+      const aerialHeight = exp(max(worldPos.y, float(0.0)).mul(-0.012));
+      const aerialDay = smoothstep(0.25, 1.6, sky.uSunIntensity);
+      const toSurf = worldPos.sub(uniforms.uCameraPos);
+      const aerialDir = normalize(
+        vec3(toSurf.x, max(toSurf.y, float(0.0)).add(viewDistFog.mul(0.08)), toSurf.z)
+      );
+      const aerialTint = sky.evaluateSkyNode(aerialDir, false);
+      const aerialFactor = clamp(
+        aerialDist.mul(aerialHeight).mul(float(0.1).add(aerialDay.mul(0.2))),
+        0.0,
+        0.32
+      ).mul(fogTrans);
+
       const finalHybrid = select(
         isOff,
         beauty.rgb,
-        directGrounded.add(addedLighting)
+        mix(litColor, aerialTint, aerialFactor)
       );
 
       // --- 6. Lumen Inspector Debug Visualization Switch ---

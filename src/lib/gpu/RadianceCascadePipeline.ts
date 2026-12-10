@@ -57,9 +57,12 @@ export class RadianceCascadePipeline {
   public readonly cascadeMergedBuffer: StorageBufferAttribute;
   /** Baked Cascade 0 L1 SH irradiance + sky visibility: 4 vec4s/probe (sh0+skyVis, shX, shY, shZ). */
   public readonly rcShBuffer: StorageBufferAttribute;
+  /** Previous-frame snapshot of `rcShBuffer` for race-free world-space temporal momentum & multi-bounce. */
+  public readonly rcShPrevBuffer: StorageBufferAttribute;
 
   public readonly uMaxTraceSteps = uniform(14, 'uint');
 
+  public readonly copyShPrevCompute: any;
   public readonly traceComputes: any[] = [];
   public readonly mergeComputes: any[] = [];
   public readonly bakeShCompute: any;
@@ -69,13 +72,27 @@ export class RadianceCascadePipeline {
     voxelRadianceBuffer: StorageBufferAttribute,
     worldUniforms: WorldVolumeUniforms,
     sky: DynamicSkyUniforms,
-    sharedRcShBuffer?: StorageBufferAttribute
+    sharedRcShBuffer?: StorageBufferAttribute,
+    sharedRcShPrevBuffer?: StorageBufferAttribute
   ) {
     this.cascadeRawBuffer = new StorageBufferAttribute(new Float32Array(RC3D_TOTAL_RAYS * 4), 4);
     this.cascadeMergedBuffer = new StorageBufferAttribute(new Float32Array(RC3D_TOTAL_RAYS * 4), 4);
     this.rcShBuffer =
       sharedRcShBuffer ??
       new StorageBufferAttribute(new Float32Array(RC3D_C0_PROBE_COUNT * 4 * 4), 4);
+    this.rcShPrevBuffer =
+      sharedRcShPrevBuffer ??
+      new StorageBufferAttribute(new Float32Array(RC3D_C0_PROBE_COUNT * 4 * 4), 4);
+
+    // Snapshot `rcShBuffer` -> `rcShPrevBuffer` (2 storage buffers) before lighting & baking
+    const shSnapRO = storage(this.rcShBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4).toReadOnly();
+    const shSnapPrevRW = storage(this.rcShPrevBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4);
+    this.copyShPrevCompute = Fn(() => {
+      const idx = instanceIndex;
+      If(idx.lessThan(uint(RC3D_C0_PROBE_COUNT * 4)), () => {
+        shSnapPrevRW.element(idx).assign(shSnapRO.element(idx));
+      });
+    })().compute(RC3D_C0_PROBE_COUNT * 4);
 
     const sdfRO = storage(voxelSdfBuffer, 'float', VOXEL_TOTAL_COUNT).toReadOnly();
     const radRO = storage(voxelRadianceBuffer, 'vec4', VOXEL_TOTAL_COUNT).toReadOnly();
@@ -317,12 +334,30 @@ export class RadianceCascadePipeline {
       this.mergeComputes.push(mergeKernel);
     }
 
-    // --- Stage C: Bake Merged Cascade 0 -> L1 Spherical Harmonics + Sky Visibility (3 storage buffers) ---
+    // --- Stage C: Bake Merged Cascade 0 -> L1 SH + World-Space Reprojected Temporal Momentum (4 storage buffers) ---
     const mergedRO = storage(this.cascadeMergedBuffer, 'vec4', RC3D_TOTAL_RAYS).toReadOnly();
     const sdfBakeRO = storage(voxelSdfBuffer, 'float', VOXEL_TOTAL_COUNT).toReadOnly();
+    const shPrevRO = storage(this.rcShPrevBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4).toReadOnly();
     const shRW = storage(this.rcShBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4);
     const c0 = RC3D_CASCADES[0];
     const c0Dirs = c0.octDim * c0.octDim;
+
+    const clampIntToUintC0 = (v: any, maxVal: number) =>
+      uint(
+        select(
+          v.lessThan(int(0)),
+          int(0),
+          select(v.greaterThan(int(maxVal)), int(maxVal), v)
+        )
+      );
+
+    const fetchPrevSh = (ix: any, iy: any, iz: any, slot: number) => {
+      const cx = clampIntToUintC0(ix, c0.probesX - 1);
+      const cy = clampIntToUintC0(iy, c0.probesY - 1);
+      const cz = clampIntToUintC0(iz, c0.probesZ - 1);
+      const pIdx = cz.mul(uint(c0.probesY)).add(cy).mul(uint(c0.probesX)).add(cx);
+      return shPrevRO.element(pIdx.mul(uint(4)).add(uint(slot)));
+    };
 
     this.bakeShCompute = Fn(() => {
       const probeIdx = instanceIndex;
@@ -377,11 +412,86 @@ export class RadianceCascadePipeline {
         skyVis.addAssign(val.w.mul(upWeight).mul(invDirs).mul(4.0));
       });
 
+      const outSh0 = sh0.toVar();
+      const outShX = shX.toVar();
+      const outShY = shY.toVar();
+      const outShZ = shZ.toVar();
+      const outSkyVis = clamp(skyVis, 0.0, 1.0).toVar();
+
+      // World-space temporal momentum: reproject `probeWorldPos` into previous frame's Cascade 0 grid
+      // and exponentially smooth SH irradiance so scrolling, proxy swaps, & tier changes NEVER flicker!
+      const prevUvw = probeWorldPos.sub(u.uPrevGridMin).mul(u.uPrevInvGridSize);
+      const hasPrevHistory = u.uTemporalBlend
+        .lessThan(0.995)
+        .and(prevUvw.x.greaterThan(0.01))
+        .and(prevUvw.x.lessThan(0.99))
+        .and(prevUvw.y.greaterThan(0.01))
+        .and(prevUvw.y.lessThan(0.99))
+        .and(prevUvw.z.greaterThan(0.01))
+        .and(prevUvw.z.lessThan(0.99));
+
+      If(hasPrevHistory, () => {
+        const fx = prevUvw.x.mul(float(c0.probesX)).sub(0.5);
+        const fy = prevUvw.y.mul(float(c0.probesY)).sub(0.5);
+        const fz = prevUvw.z.mul(float(c0.probesZ)).sub(0.5);
+        const ix = int(floor(fx));
+        const iy = int(floor(fy));
+        const iz = int(floor(fz));
+        const tx = clamp(fract(fx), 0.0, 1.0);
+        const ty = clamp(fract(fy), 0.0, 1.0);
+        const tz = clamp(fract(fz), 0.0, 1.0);
+        const ox = float(1.0).sub(tx);
+        const oy = float(1.0).sub(ty);
+        const oz = float(1.0).sub(tz);
+
+        const pSh0Sum = vec4(0.0).toVar();
+        const pShXSum = vec3(0.0).toVar();
+        const pShYSum = vec3(0.0).toVar();
+        const pShZSum = vec3(0.0).toVar();
+        const wSum = float(1e-5).toVar();
+
+        const corners: Array<[any, any, any, any]> = [
+          [ix, iy, iz, ox.mul(oy).mul(oz)],
+          [ix.add(int(1)), iy, iz, tx.mul(oy).mul(oz)],
+          [ix, iy.add(int(1)), iz, ox.mul(ty).mul(oz)],
+          [ix.add(int(1)), iy.add(int(1)), iz, tx.mul(ty).mul(oz)],
+          [ix, iy, iz.add(int(1)), ox.mul(oy).mul(tz)],
+          [ix.add(int(1)), iy, iz.add(int(1)), tx.mul(oy).mul(tz)],
+          [ix, iy.add(int(1)), iz.add(int(1)), ox.mul(ty).mul(tz)],
+          [ix.add(int(1)), iy.add(int(1)), iz.add(int(1)), tx.mul(ty).mul(tz)],
+        ];
+
+        for (let c = 0; c < 8; c++) {
+          const [cx, cy, cz, triW] = corners[c];
+          const s1 = fetchPrevSh(cx, cy, cz, 1);
+          const validW = mix(float(0.04), float(1.0), clamp(s1.w, 0.0, 1.0));
+          const w = triW.mul(validW);
+          pSh0Sum.addAssign(fetchPrevSh(cx, cy, cz, 0).mul(w));
+          pShXSum.addAssign(s1.xyz.mul(w));
+          pShYSum.addAssign(fetchPrevSh(cx, cy, cz, 2).xyz.mul(w));
+          pShZSum.addAssign(fetchPrevSh(cx, cy, cz, 3).xyz.mul(w));
+          wSum.addAssign(w);
+        }
+
+        const invW = float(1.0).div(wSum);
+        const prev0 = pSh0Sum.mul(invW);
+        const prevX = pShXSum.mul(invW);
+        const prevY = pShYSum.mul(invW);
+        const prevZ = pShZSum.mul(invW);
+
+        const alpha = clamp(u.uTemporalBlend, 0.05, 1.0);
+        outSh0.assign(mix(prev0.xyz, sh0, alpha));
+        outShX.assign(mix(prevX, shX, alpha));
+        outShY.assign(mix(prevY, shY, alpha));
+        outShZ.assign(mix(prevZ, shZ, alpha));
+        outSkyVis.assign(mix(prev0.w, outSkyVis, alpha));
+      });
+
       const outBase = probeIdx.mul(uint(4));
-      shRW.element(outBase).assign(vec4(sh0, clamp(skyVis, 0.0, 1.0)));
-      shRW.element(outBase.add(uint(1))).assign(vec4(shX, probeValid));
-      shRW.element(outBase.add(uint(2))).assign(vec4(shY, float(0.0)));
-      shRW.element(outBase.add(uint(3))).assign(vec4(shZ, float(0.0)));
+      shRW.element(outBase).assign(vec4(outSh0, clamp(outSkyVis, 0.0, 1.0)));
+      shRW.element(outBase.add(uint(1))).assign(vec4(outShX, probeValid));
+      shRW.element(outBase.add(uint(2))).assign(vec4(outShY, float(0.0)));
+      shRW.element(outBase.add(uint(3))).assign(vec4(outShZ, float(0.0)));
     })().compute(RC3D_C0_PROBE_COUNT);
   }
 }

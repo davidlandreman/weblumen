@@ -19,7 +19,7 @@ import {
   type WebLumenOptions,
   type WebniteProxyProviderLike,
 } from '../types.js';
-import { RC3D_C0_PROBE_COUNT, RC3D_TOTAL_RAYS } from '../math/octahedral.js';
+import { RC3D_C0_PROBE_COUNT, RC3D_CASCADES, RC3D_TOTAL_RAYS } from '../math/octahedral.js';
 import { DynamicSkyUniforms, sampleTimeOfDaySky } from '../sky/DynamicSky.js';
 import { ProxyRegistry } from '../scene/ProxyRegistry.js';
 import { LightRegistry } from '../scene/LightRegistry.js';
@@ -59,6 +59,7 @@ export class WebLumenSystem {
   public readonly budget: WebLumenBudgetController;
 
   private readonly _rcShBuffer: StorageBufferAttribute;
+  private readonly _rcShPrevBuffer: StorageBufferAttribute;
   private readonly _worldPipeline: WorldVoxelSDFPipeline;
   private readonly _rcPipeline: RadianceCascadePipeline;
   private readonly _tiledLightPipeline: TiledLightPipeline;
@@ -66,6 +67,7 @@ export class WebLumenSystem {
   private readonly _renderPipeline: RenderPipeline;
 
   private _enabled = true;
+  private _hasRenderedOpaqueDepth = false;
   private _renderMode: LumenRenderMode;
   private _vizMode: LumenVizMode;
   private _worldCenter: [number, number, number];
@@ -76,6 +78,11 @@ export class WebLumenSystem {
   private _frameCounter = 0;
   private _voxelUpdateInterval: number;
   private _sunSkyState: LumenSunSkyState;
+  private _temporalBlend = 0.22;
+  private _hasBakedShHistory = false;
+  private readonly _lastBakedGridMin = new THREE.Vector3();
+  private readonly _lastBakedInvGridSize = new THREE.Vector3(1, 1, 1);
+  private readonly _lastBakedCenter = new THREE.Vector3();
 
   private readonly _renderSize = new THREE.Vector2();
 
@@ -106,8 +113,13 @@ export class WebLumenSystem {
     this._sunSkyState = sampleTimeOfDaySky(10.5);
     this.sky.sync(this._sunSkyState);
 
-    // Shared Cascade 0 L1 SH buffer (written by RC3D Bake, read by World Multi-Bounce & Composite)
+    // Shared Cascade 0 L1 SH ping-pong buffers (written by RC3D Bake, read cleanly via prev snapshot
+    // for world-space reprojected multi-bounce & exponential temporal momentum!)
     this._rcShBuffer = new StorageBufferAttribute(
+      new Float32Array(RC3D_C0_PROBE_COUNT * 4 * 4),
+      4
+    );
+    this._rcShPrevBuffer = new StorageBufferAttribute(
       new Float32Array(RC3D_C0_PROBE_COUNT * 4 * 4),
       4
     );
@@ -115,7 +127,7 @@ export class WebLumenSystem {
     this._worldPipeline = new WorldVoxelSDFPipeline(
       this.proxies.proxyBuffer,
       this.lights.lightBuffer,
-      this._rcShBuffer,
+      this._rcShPrevBuffer,
       this.sky,
       this._worldCenter,
       this._worldHalfExtentXZ,
@@ -128,7 +140,8 @@ export class WebLumenSystem {
       this._worldPipeline.voxelRadianceBuffer,
       this._worldPipeline.uniforms,
       this.sky,
-      this._rcShBuffer
+      this._rcShBuffer,
+      this._rcShPrevBuffer
     );
 
     this._tiledLightPipeline = new TiledLightPipeline(this.lights.lightBuffer);
@@ -276,12 +289,15 @@ export class WebLumenSystem {
     let cy = center[1];
     let cz = center[2];
     if (snapToVoxel) {
-      const vx = (halfExtentXZ * 2) / VOXEL_DIM_X;
-      const vy = heightY / VOXEL_DIM_Y;
-      const vz = (halfExtentXZ * 2) / VOXEL_DIM_Z;
-      cx = Math.round(cx / vx) * vx;
-      cy = Math.round(cy / vy) * vy;
-      cz = Math.round(cz / vz) * vz;
+      // Snap translation to whole Cascade-0 probe multiples (4 voxels in XZ, 3 voxels in Y)
+      // so both voxels AND the Cascade-0 GI probe lattice remain world-locked during scrolling!
+      const c0 = RC3D_CASCADES[0];
+      const px = (halfExtentXZ * 2) / c0.probesX;
+      const py = heightY / c0.probesY;
+      const pz = (halfExtentXZ * 2) / c0.probesZ;
+      cx = Math.round(cx / px) * px;
+      cy = Math.round(cy / py) * py;
+      cz = Math.round(cz / pz) * pz;
     }
 
     const changed =
@@ -353,8 +369,17 @@ export class WebLumenSystem {
   }
 
   /** Enable or disable WebLumen cleanly (when false, `render()` falls back to stock `renderer.render()`). */
+  /** Set exponential temporal smoothing alpha `(0.05..1.0]` for Cascade 0 GI momentum (`1.0` = instant). */
+  public setTemporalBlend(alpha: number): void {
+    this._temporalBlend = Math.max(0.05, Math.min(1.0, alpha));
+  }
+
   public setEnabled(enabled: boolean): void {
     this._enabled = enabled;
+    if (!enabled) {
+      this._hasRenderedOpaqueDepth = false;
+      this._hasBakedShHistory = false;
+    }
   }
 
   public isEnabled(): boolean {
@@ -371,6 +396,7 @@ export class WebLumenSystem {
       this._worldPipeline.sdfPassXCompute,
       this._worldPipeline.sdfPassYCompute,
       this._worldPipeline.sdfPassZCompute,
+      this._rcPipeline.copyShPrevCompute,
       this._worldPipeline.lightVoxelsCompute,
       ...this._rcPipeline.traceComputes,
       ...this._rcPipeline.mergeComputes,
@@ -452,6 +478,9 @@ export class WebLumenSystem {
     (this._composite.uniforms.uCameraWorldMatrix.value as THREE.Matrix4).copy(
       this.camera.matrixWorld
     );
+    (this._composite.uniforms.uCameraViewMatrix.value as THREE.Matrix4).copy(
+      this.camera.matrixWorldInverse
+    );
     this.camera.getWorldPosition(this._composite.uniforms.uCameraPos.value as THREE.Vector3);
     this._composite.uniforms.uTilesX.value = this._tiledLightPipeline.tilesX;
     this._composite.uniforms.uTilesY.value = this._tiledLightPipeline.tilesY;
@@ -485,6 +514,27 @@ export class WebLumenSystem {
     const wantsWorld = this._renderMode === 'hybrid' || this._renderMode === 'world-only';
     const shouldRefreshRC = this._frameCounter % q.rcUpdateInterval === 0 || forceVoxel;
 
+    // Prepare race-free previous-grid uniforms & snapshot before lighting/baking RC3D
+    if (wantsWorld && shouldRefreshRC) {
+      const currMin = this._worldPipeline.uniforms.uGridMin.value as THREE.Vector3;
+      const currInv = this._worldPipeline.uniforms.uInvGridSize.value as THREE.Vector3;
+      const jumpDist = Math.hypot(
+        this._worldCenter[0] - this._lastBakedCenter.x,
+        this._worldCenter[1] - this._lastBakedCenter.y,
+        this._worldCenter[2] - this._lastBakedCenter.z
+      );
+      const isTeleport = !this._hasBakedShHistory || jumpDist > this._worldHalfExtentXZ * 1.5;
+
+      (this._worldPipeline.uniforms.uPrevGridMin.value as THREE.Vector3).copy(
+        isTeleport ? currMin : this._lastBakedGridMin
+      );
+      (this._worldPipeline.uniforms.uPrevInvGridSize.value as THREE.Vector3).copy(
+        isTeleport ? currInv : this._lastBakedInvGridSize
+      );
+      this._worldPipeline.uniforms.uTemporalBlend.value = isTeleport ? 1.0 : this._temporalBlend;
+      computeQueue.push(this._rcPipeline.copyShPrevCompute);
+    }
+
     if (wantsWorld && needsVoxelUpdate && shouldRefreshRC) {
       const volumeBounds: LumenVolumeBounds = {
         min: [
@@ -515,7 +565,7 @@ export class WebLumenSystem {
       this._worldDirtyCounter++;
     }
 
-    // 2. Surface Radiance Injection + 4-Cascade 3D Radiance Cascades + L1 SH Bake
+    // 2. Surface Radiance Injection + 4-Cascade 3D Radiance Cascades + Temporal Momentum L1 SH Bake
     if (wantsWorld && shouldRefreshRC) {
       this._worldPipeline.uniforms.uLightCount.value = this.lights.activeCount;
       computeQueue.push(
@@ -530,6 +580,16 @@ export class WebLumenSystem {
     computeQueue.push(this._tiledLightPipeline.cullCompute);
 
     this.renderer.compute(computeQueue);
+
+    if (wantsWorld && shouldRefreshRC) {
+      this._lastBakedGridMin.copy(this._worldPipeline.uniforms.uGridMin.value as THREE.Vector3);
+      this._lastBakedInvGridSize.copy(
+        this._worldPipeline.uniforms.uInvGridSize.value as THREE.Vector3
+      );
+      this._lastBakedCenter.set(this._worldCenter[0], this._worldCenter[1], this._worldCenter[2]);
+      this._hasBakedShHistory = true;
+    }
+
     this._frameCounter++;
   }
 
@@ -539,11 +599,30 @@ export class WebLumenSystem {
    */
   public render(): void {
     if (!this._enabled) {
+      this._hasRenderedOpaqueDepth = false;
       this.renderer.render(this.scene, this.camera);
       return;
     }
     this.update();
     this._renderPipeline.render();
+    this._hasRenderedOpaqueDepth = true;
+  }
+
+  /**
+   * Returns the opaque scene `DepthTexture` and pixel dimensions populated by the most recent
+   * WebLumen MRT pass (ideal for downstream GPU Hi-Z occlusion culling in `WebniteSystem`).
+   * Returns `null` before the first rendered frame or while WebLumen is disabled.
+   */
+  public getSceneDepthTarget(): {
+    readonly texture: THREE.DepthTexture;
+    readonly width: number;
+    readonly height: number;
+  } | null {
+    if (!this._enabled || !this._hasRenderedOpaqueDepth) return null;
+    const rt = this._composite?.scenePass?.renderTarget as THREE.RenderTarget | undefined;
+    const depthTex = rt?.depthTexture as THREE.DepthTexture | null | undefined;
+    if (!rt || !depthTex || rt.width <= 0 || rt.height <= 0) return null;
+    return { texture: depthTex, width: rt.width, height: rt.height };
   }
 
   public getStats(): LumenStats {

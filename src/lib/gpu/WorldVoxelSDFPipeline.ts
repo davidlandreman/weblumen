@@ -48,6 +48,11 @@ export interface WorldVolumeUniforms {
   readonly uGridSize: any;
   readonly uVoxelSize: any;
   readonly uInvGridSize: any;
+  /** Previous RC-bake grid origin & inverse size for world-space reprojected multi-bounce & momentum. */
+  readonly uPrevGridMin: any;
+  readonly uPrevInvGridSize: any;
+  /** Exponential temporal smoothing factor `(0..1]` for Cascade 0 L1 SH updates (1.0 = instant). */
+  readonly uTemporalBlend: any;
   readonly uProxyCount: any;
   readonly uLightCount: any;
   readonly uMultiBounceGain: any;
@@ -123,6 +128,9 @@ export class WorldVoxelSDFPipeline {
       uGridSize: uniform(sizeVec),
       uVoxelSize: uniform(voxVec),
       uInvGridSize: uniform(invVec),
+      uPrevGridMin: uniform(minVec.clone()),
+      uPrevInvGridSize: uniform(invVec.clone()),
+      uTemporalBlend: uniform(1.0),
       uProxyCount: uniform(0, 'uint'),
       uLightCount: uniform(0, 'uint'),
       uMultiBounceGain: uniform(0.55),
@@ -489,30 +497,42 @@ export class WorldVoxelSDFPipeline {
         });
       });
 
-      // 3. Multi-bounce feedback from previous-frame Cascade 0 L1 SH irradiance!
-      const uvw: any = clamp(worldPos.sub(u.uGridMin).mul(u.uInvGridSize), vec3(0.001), vec3(0.999));
-      const px = uint(clamp(floor(uvw.x.mul(float(c0.probesX))), 0.0, float(c0.probesX - 1)));
-      const py = uint(clamp(floor(uvw.y.mul(float(c0.probesY))), 0.0, float(c0.probesY - 1)));
-      const pz = uint(clamp(floor(uvw.z.mul(float(c0.probesZ))), 0.0, float(c0.probesZ - 1)));
-      const shBase = pz
-        .mul(uint(c0.probesY))
-        .add(py)
-        .mul(uint(c0.probesX))
-        .add(px)
-        .mul(uint(4));
+      // 3. World-space reprojected multi-bounce feedback from previous-frame Cascade 0 L1 SH!
+      //    Sampling via `uPrevGridMin`/`uPrevInvGridSize` prevents misaligned bounce flashes when scrolling.
+      const prevUvw: any = worldPos.sub(u.uPrevGridMin).mul(u.uPrevInvGridSize);
+      const prevInBounds = prevUvw.x
+        .greaterThan(0.002)
+        .and(prevUvw.x.lessThan(0.998))
+        .and(prevUvw.y.greaterThan(0.002))
+        .and(prevUvw.y.lessThan(0.998))
+        .and(prevUvw.z.greaterThan(0.002))
+        .and(prevUvw.z.lessThan(0.998));
 
-      const sh0 = rcShRO3.element(shBase).xyz;
-      const shX = rcShRO3.element(shBase.add(uint(1))).xyz;
-      const shY = rcShRO3.element(shBase.add(uint(2))).xyz;
-      const shZ = rcShRO3.element(shBase.add(uint(3))).xyz;
+      const multiBounce = vec3(0.0).toVar();
+      If(prevInBounds, () => {
+        const px = uint(clamp(floor(prevUvw.x.mul(float(c0.probesX))), 0.0, float(c0.probesX - 1)));
+        const py = uint(clamp(floor(prevUvw.y.mul(float(c0.probesY))), 0.0, float(c0.probesY - 1)));
+        const pz = uint(clamp(floor(prevUvw.z.mul(float(c0.probesZ))), 0.0, float(c0.probesZ - 1)));
+        const shBase = pz
+          .mul(uint(c0.probesY))
+          .add(py)
+          .mul(uint(c0.probesX))
+          .add(px)
+          .mul(uint(4));
 
-      const prevR = evaluateL1SHChannelTSL(sh0.x, vec3(shX.x, shY.x, shZ.x), surfN);
-      const prevG = evaluateL1SHChannelTSL(sh0.y, vec3(shX.y, shY.y, shZ.y), surfN);
-      const prevB = evaluateL1SHChannelTSL(sh0.z, vec3(shX.z, shY.z, shZ.z), surfN);
-      // Provably contractive energy-conserving multi-bounce feedback (zero runaway white-out!)
-      const safeAlbedo = min(albedo, vec3(0.82));
-      const safePrev = min(vec3(prevR, prevG, prevB), vec3(3.0));
-      const multiBounce = safeAlbedo.mul(safePrev).mul(u.uMultiBounceGain).mul(0.65);
+        const sh0 = rcShRO3.element(shBase).xyz;
+        const shX = rcShRO3.element(shBase.add(uint(1))).xyz;
+        const shY = rcShRO3.element(shBase.add(uint(2))).xyz;
+        const shZ = rcShRO3.element(shBase.add(uint(3))).xyz;
+
+        const prevR = evaluateL1SHChannelTSL(sh0.x, vec3(shX.x, shY.x, shZ.x), surfN);
+        const prevG = evaluateL1SHChannelTSL(sh0.y, vec3(shX.y, shY.y, shZ.y), surfN);
+        const prevB = evaluateL1SHChannelTSL(sh0.z, vec3(shX.z, shY.z, shZ.z), surfN);
+        // Provably contractive energy-conserving multi-bounce feedback (zero runaway white-out!)
+        const safeAlbedo = min(albedo, vec3(0.82));
+        const safePrev = min(vec3(prevR, prevG, prevB), vec3(3.0));
+        multiBounce.assign(safeAlbedo.mul(safePrev).mul(u.uMultiBounceGain).mul(0.65));
+      });
 
       const totalRad = directSun.add(lightAccum).add(em).add(multiBounce);
       radRW3.element(idx).assign(vec4(totalRad, float(1.0)));

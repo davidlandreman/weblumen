@@ -559,7 +559,9 @@ export class ProxyRegistry {
     let staticLimit = staticCandidates.length;
     let dynLimit = dynCandidates.length;
     if (needBudgetSplit) {
-      const reservedDyn = Math.min(dynCandidates.length, Math.floor(maxCount * 0.35));
+      // Prioritize static architectural structures (buildings/ground) so scrolling never evicts
+      // solid walls from the 3D SDF when dense trees/props are nearby.
+      const reservedDyn = Math.min(dynCandidates.length, Math.floor(maxCount * 0.25));
       staticLimit = Math.min(staticCandidates.length, maxCount - reservedDyn);
       dynLimit = Math.min(dynCandidates.length, maxCount - staticLimit);
       if (hasVol && staticCandidates.length > staticLimit) {
