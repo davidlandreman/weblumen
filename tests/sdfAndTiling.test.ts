@@ -258,4 +258,48 @@ describe('ProxyRegistry, LightRegistry, Sky & Adaptive Budget', () => {
     registry.setLights(manyLights, new THREE.Vector3(0, 5, 0));
     expect(registry.lights[0]?.id).toBe('near_headlight');
   });
+
+  it('packs continuous shadowStrength [0..1] alongside contributeGI cleanly in lightData[3].w', () => {
+    const lights = new LightRegistry(8);
+    lights.setLights([
+      // Default: castShadows=true, contributeGI=true -> flags = 2 + 1 = 3.0
+      { kind: 'spot', position: [0, 1, 0], color: [1, 1, 1], intensity: 10, range: 20 },
+      // Fading shadow with GI on -> flags = 2 + 0.45 = 2.45
+      {
+        kind: 'spot',
+        position: [1, 1, 0],
+        color: [1, 1, 1],
+        intensity: 10,
+        range: 20,
+        shadowStrength: 0.45,
+        contributeGI: true,
+      },
+      // Fading shadow with GI off -> flags = 0 + 0.6 = 0.6
+      {
+        kind: 'point',
+        position: [2, 1, 0],
+        color: [1, 1, 1],
+        intensity: 10,
+        range: 20,
+        shadowStrength: 0.6,
+        contributeGI: false,
+      },
+      // castShadows: false overrides shadowStrength -> flags = 2 + 0 = 2.0
+      {
+        kind: 'spot',
+        position: [3, 1, 0],
+        color: [1, 1, 1],
+        intensity: 10,
+        range: 20,
+        castShadows: false,
+        shadowStrength: 0.9,
+        contributeGI: true,
+      },
+    ]);
+    const stride = LIGHT_VEC4_STRIDE * 4;
+    expect(lights.lightDataArray[0 * stride + 15]).toBeCloseTo(3.0, 5);
+    expect(lights.lightDataArray[1 * stride + 15]).toBeCloseTo(2.45, 5);
+    expect(lights.lightDataArray[2 * stride + 15]).toBeCloseTo(0.6, 5);
+    expect(lights.lightDataArray[3 * stride + 15]).toBeCloseTo(2.0, 5);
+  });
 });

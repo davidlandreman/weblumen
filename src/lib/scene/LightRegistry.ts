@@ -12,7 +12,7 @@ import {
  *   [0] = vec4(posX, posY, posZ, range)
  *   [1] = vec4(colorR, colorG, colorB, intensity)
  *   [2] = vec4(dirOrEndX, dirOrEndY, dirOrEndZ, kindFloat)  // 0=point, 1=spot, 2=tube, 3=rect
- *   [3] = vec4(cosInner, cosOuter, radius, flags)           // flags bit 0: castShadows, bit 1: contributeGI
+ *   [3] = vec4(cosInner, cosOuter, radius, flags)           // flags = (contributeGI ? 2 : 0) + clamp(shadowStrength, 0, 1)
  */
 export const LIGHT_VEC4_STRIDE = 4;
 
@@ -107,9 +107,14 @@ export class LightRegistry {
       const cosInner = Math.cos(l.innerAngle ?? 0.35);
       const cosOuter = Math.cos(Math.max(l.outerAngle ?? 0.72, (l.innerAngle ?? 0.35) + 0.02));
       const radius = Math.max(0.05, l.radius ?? (l.kind === 'tube' ? 0.14 : 0.25));
-      const castShadows = l.castShadows !== false ? 1 : 0;
+      const rawShadowStrength =
+        l.castShadows === false
+          ? 0
+          : l.shadowStrength !== undefined
+            ? Math.max(0, Math.min(1, l.shadowStrength))
+            : 1;
       const contributeGI = l.contributeGI !== false ? 2 : 0;
-      const flags = castShadows | contributeGI;
+      const flags = contributeGI + rawShadowStrength;
 
       const base = written * LIGHT_VEC4_STRIDE * 4;
       arr[base + 0] = px;

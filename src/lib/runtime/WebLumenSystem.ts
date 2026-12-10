@@ -81,6 +81,8 @@ export class WebLumenSystem {
   private _worldDirtyCounter = 0;
   private _frameCounter = 0;
   private _voxelUpdateInterval: number;
+  private _directContactShadows: boolean;
+  private _directContactShadowMaxDist: number;
   private _sunSkyState: LumenSunSkyState;
   private _temporalBlend = 0.22;
   private _hasBakedShHistory = false;
@@ -109,6 +111,8 @@ export class WebLumenSystem {
     this._renderMode = options.renderMode ?? 'hybrid';
     this._vizMode = options.visualizationMode ?? 'final';
     this._voxelUpdateInterval = Math.max(1, Math.round(options.voxelUpdateInterval ?? 1));
+    this._directContactShadows = options.directContactShadows !== false;
+    this._directContactShadowMaxDist = Math.max(0, options.directContactShadowMaxDist ?? 8.5);
 
     this.proxies = new ProxyRegistry();
     this.lights = new LightRegistry();
@@ -183,6 +187,7 @@ export class WebLumenSystem {
     this._composite.uniforms.uReflectionIntensity.value = options.reflectionIntensity ?? 1.0;
     this._composite.uniforms.uScreenSpaceStrength.value = options.screenSpaceStrength ?? 0.85;
     this._composite.uniforms.uDirectLightIntensity.value = options.directLightIntensity ?? 1.0;
+    this._composite.uniforms.uDirectContactShadowMaxDist.value = this._directContactShadowMaxDist;
     this._composite.uniforms.uRenderMode.value = LUMEN_RENDER_MODE_TO_INT[this._renderMode];
     this._composite.uniforms.uVizMode.value = LUMEN_VIZ_MODE_TO_INT[this._vizMode];
 
@@ -376,6 +381,20 @@ export class WebLumenSystem {
     this._composite.uniforms.uDirectLightIntensity.value = Math.max(0, value);
   }
 
+  /** Enable or disable near-field screen-space contact shadows on shadow-casting dynamic lights. */
+  public setDirectContactShadows(enabled: boolean): void {
+    this._directContactShadows = enabled;
+    this._composite.uniforms.uDirectContactShadowSteps.value = enabled
+      ? this.budget.params.directContactShadowSteps
+      : 0;
+  }
+
+  /** Set maximum world-space ray length in meters for dynamic light screen-space contact shadows. */
+  public setDirectContactShadowMaxDist(meters: number): void {
+    this._directContactShadowMaxDist = Math.max(0, meters);
+    this._composite.uniforms.uDirectContactShadowMaxDist.value = this._directContactShadowMaxDist;
+  }
+
   /** Enable or disable smooth GPU Eye Adaptation (Auto-Exposure) for shaded vs sunlit views. */
   public setAutoExposureEnabled(enabled: boolean): void {
     this._autoExposureEnabled = enabled;
@@ -556,6 +575,10 @@ export class WebLumenSystem {
     this._composite.uniforms.uSsrStepGrowth.value = q.ssrStepGrowth;
     this._composite.uniforms.uWorldReflSteps.value = q.worldReflSteps;
     this._composite.uniforms.uDirectShadowSteps.value = q.directShadowSteps;
+    this._composite.uniforms.uDirectContactShadowSteps.value = this._directContactShadows
+      ? q.directContactShadowSteps
+      : 0;
+    this._composite.uniforms.uDirectContactShadowMaxDist.value = this._directContactShadowMaxDist;
     this._composite.uniforms.uFrameIndex.value = this._frameCounter;
 
     // Sync camera matrices for Tiled Lights & Hybrid Composite

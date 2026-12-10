@@ -117,6 +117,8 @@ export interface HybridCompositeHandle {
     readonly uSsrStepGrowth: any;
     readonly uWorldReflSteps: any;
     readonly uDirectShadowSteps: any;
+    readonly uDirectContactShadowSteps: any;
+    readonly uDirectContactShadowMaxDist: any;
     readonly uFrameIndex: any;
     readonly uFogMode: any;
     readonly uFogNear: any;
@@ -244,6 +246,8 @@ export function buildHybridCompositeGraph(
     uSsrStepGrowth: uniform(1.21),
     uWorldReflSteps: uniform(18, 'uint'),
     uDirectShadowSteps: uniform(8, 'uint'),
+    uDirectContactShadowSteps: uniform(6, 'uint'),
+    uDirectContactShadowMaxDist: uniform(8.5),
     uFrameIndex: uniform(0, 'uint'),
     uFogMode: uniform(0, 'uint'),
     uFogNear: uniform(260.0),
@@ -411,7 +415,7 @@ export function buildHybridCompositeGraph(
     // Smoothly ramp shadows in only when light is far enough away that an occluder can fit between
     const distEnable = smoothstep(minVox.mul(1.6), minVox.mul(3.6), maxDist);
     const startT = minVox.mul(0.85);
-    const endT = max(maxDist.sub(minVox.mul(0.75)), startT.add(0.01));
+    const endT = max(maxDist.sub(minVox.mul(1.15)), startT.add(0.01));
     const span = max(endT.sub(startT), float(0.01));
 
     const fSteps = max(float(uniforms.uDirectShadowSteps), float(4.0));
@@ -433,11 +437,15 @@ export function buildHybridCompositeGraph(
 
       If(inBounds, () => {
         const d = sampleTrilinearSdf(p);
-        // Smooth cone radius grows softly with distance from the surface, tapering back near the emitter
-        const coneR = max(minVox.mul(0.55), min(t, maxDist.sub(t)).mul(0.28));
+        // Smooth cone radius grows softly with distance from the surface, capped so grazing beams
+        // (e.g. headlights skimming flat ground) never self-shadow against the receiver's own voxel layer
+        const coneR = min(
+          max(minVox.mul(0.55), min(t, maxDist.sub(t)).mul(0.24)),
+          minVox.mul(0.95)
+        );
         // Fade gently at both ends so the receiver wall & light fixture never self-occlude
         const endFade = smoothstep(0.0, 0.24, uFrac).mul(
-          float(1.0).sub(smoothstep(0.78, 1.0, uFrac))
+          float(1.0).sub(smoothstep(0.72, 1.0, uFrac))
         );
         // Continuous smooth occlusion inside the cone (0 = blocked, 1 = clear)
         const clearFactor = smoothstep(minVox.mul(0.18), minVox.mul(0.18).add(coneR), d);
@@ -1004,11 +1012,95 @@ export function buildHybridCompositeGraph(
               });
 
               If(cone.greaterThan(0.001), () => {
-                // Soft 3D SDF occlusion shadow (when enabled and in world/hybrid mode!)
+                // Hybrid 3D SDF + Screen-Space Contact Shadow with continuous per-light shadowStrength [0..1]
                 const shadow = float(1.0).toVar();
-                const wantsShadow = l3.w.mod(2.0).greaterThan(0.5);
-                If(useWorld.and(wantsShadow), () => {
-                  shadow.assign(traceSdfSoftShadow(biasedWorldPos, L, dist));
+                const shadowStrength = clamp(
+                  select(l3.w.greaterThanEqual(1.5), l3.w.sub(2.0), l3.w),
+                  0.0,
+                  1.0
+                );
+                If(shadowStrength.greaterThan(0.01), () => {
+                  const vis = float(1.0).toVar();
+                  If(useWorld, () => {
+                    // Lift grazing rays (small N·L) cleanly above the receiver surface's padded SDF voxel
+                    const grazeLift = float(1.0).sub(smoothstep(0.05, 0.45, ndl));
+                    const sdfOrigin = worldPos.add(
+                      worldN.mul(minVox.mul(mix(float(0.85), float(1.48), grazeLift)))
+                    );
+                    vis.assign(traceSdfSoftShadow(sdfOrigin, L, dist));
+                  });
+                  If(
+                    useScreen
+                      .and(uniforms.uDirectContactShadowSteps.greaterThan(uint(0)))
+                      .and(uniforms.uDirectContactShadowMaxDist.greaterThan(0.1))
+                      .and(viewDistFog.lessThan(64.0)),
+                    () => {
+                      const maxRayLen = min(
+                        dist.sub(0.55),
+                        uniforms.uDirectContactShadowMaxDist
+                      );
+                      If(maxRayLen.greaterThan(0.12), () => {
+                        const lightDirV = normalize(
+                          uniforms.uCameraViewMatrix.mul(vec4(L, float(0.0))).xyz
+                        );
+                        const rayBias = max(float(0.035), viewDistFog.mul(0.0022));
+                        const rayStartV = viewPos.add(viewN.mul(rayBias));
+                        const maxHit = float(0.0).toVar();
+                        const fSteps = max(float(uniforms.uDirectContactShadowSteps), float(1.0));
+                        Loop(
+                          {
+                            start: uint(0),
+                            end: uniforms.uDirectContactShadowSteps,
+                            type: 'uint',
+                            condition: '<',
+                          },
+                          ({ i: ci }: any) => {
+                            const frac = float(ci).add(0.35).add(ign.mul(0.55)).div(fSteps);
+                            const tRay = max(
+                              float(0.08),
+                              maxRayLen.mul(frac.mul(0.35).add(frac.mul(frac).mul(0.65)))
+                            );
+                            const pView = rayStartV.add(lightDirV.mul(tRay));
+                            // Guard against projecting points behind the camera near plane
+                            If(pView.z.lessThan(-0.15), () => {
+                              const pUv = getScreenPosition(pView, uniforms.uProjMatrix);
+                              const inBounds = pUv.x
+                                .greaterThan(0.002)
+                                .and(pUv.x.lessThan(0.998))
+                                .and(pUv.y.greaterThan(0.002))
+                                .and(pUv.y.lessThan(0.998));
+                              If(inBounds, () => {
+                                const sDepth = depthTex.sample(pUv).r;
+                                If(sDepth.lessThan(0.9999), () => {
+                                  const hitView = getViewPosition(
+                                    pUv,
+                                    sDepth,
+                                    uniforms.uProjMatrixInv
+                                  );
+                                  const zDiff = hitView.z.sub(pView.z);
+                                  const zBias = max(float(0.03), viewDistFog.mul(0.0025)).add(
+                                    tRay.mul(0.015)
+                                  );
+                                  const thickness = max(float(0.35), tRay.mul(0.48));
+                                  const hitW = smoothstep(zBias, zBias.mul(2.4), zDiff).mul(
+                                    float(1.0).sub(
+                                      smoothstep(thickness.mul(0.55), thickness, zDiff)
+                                    )
+                                  );
+                                  const endFade = float(1.0).sub(smoothstep(0.65, 1.0, frac));
+                                  maxHit.assign(max(maxHit, hitW.mul(endFade)));
+                                });
+                              });
+                            });
+                          }
+                        );
+                        const camFade = float(1.0).sub(smoothstep(48.0, 64.0, viewDistFog));
+                        const ssVis = float(1.0).sub(maxHit.mul(camFade).mul(0.88));
+                        vis.assign(min(vis, ssVis));
+                      });
+                    }
+                  );
+                  shadow.assign(mix(float(1.0), vis, shadowStrength));
                 });
 
                 // GGX Cook-Torrance specular (using Karis representative point for tube lights!) + Lambert diffuse

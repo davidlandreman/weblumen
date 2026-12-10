@@ -68,8 +68,15 @@ export interface LumenLight {
   readonly outerAngle?: number;
   /** Physical emitter radius / half-width in meters (controls soft specular highlight & tube thickness). */
   readonly radius?: number;
-  /** Whether this light traces soft 3D SDF shadows in the tiled direct pass (default true). */
+  /** Whether this light traces shadows in the tiled direct pass (default true). */
   readonly castShadows?: boolean;
+  /**
+   * Continuous per-light shadow opacity in `[0..1]` for smooth distance/LOD shadow fade-in/out
+   * without popping (blends both 3D SDF and screen-space contact shadows).
+   * When omitted, defaults to `castShadows === false ? 0 : 1`. Setting `castShadows: false`
+   * forces `0`. At `0`, shadow raymarching is skipped completely for zero GPU cost.
+   */
+  readonly shadowStrength?: number;
   /** Whether this light also injects bounced radiance into the 3D Radiance Cascades (default true). */
   readonly contributeGI?: boolean;
 }
@@ -200,6 +207,14 @@ export interface WebLumenOptions {
   screenSpaceStrength?: number;
   /** Tiled analytic direct light intensity multiplier (default 1.0). */
   directLightIntensity?: number;
+  /**
+   * Enable near-field screen-space contact shadows for shadow-casting dynamic lights alongside
+   * 3D SDF soft shadows, capturing crisp close-up silhouettes (pedestrians, curbs, vehicles, poles).
+   * Default `true`.
+   */
+  directContactShadows?: boolean;
+  /** Maximum world-space ray length in meters for dynamic light contact shadows (default `8.5`). */
+  directContactShadowMaxDist?: number;
   /** Subtle HDR bloom intensity (default 0.22; set 0 to disable). */
   bloomStrength?: number;
   /** Enable smooth GPU Eye Adaptation / Auto-Exposure (default true). */
