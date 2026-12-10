@@ -5,10 +5,12 @@ import {
   Fn,
   If,
   Loop,
+  clamp,
   float,
   instanceIndex,
   length,
   max,
+  select,
   sqrt,
   storage,
   uint,
@@ -100,11 +102,25 @@ export class TiledLightPipeline {
         const lBase = i.mul(uint(LIGHT_VEC4_STRIDE));
         const l0 = lightRO.element(lBase);
         const l2 = lightRO.element(lBase.add(uint(2)));
+        const l3 = lightRO.element(lBase.add(uint(3)));
 
-        // Compute conservative world-space bounding sphere (centered at midpoint for tube lights)
+        // Compute tight conservative world-space bounding sphere:
+        // - Spotlights: tight forward cone bounding sphere (4-5x smaller volume than apex sphere,
+        //   eliminating false tile overlap behind car headlights & downward streetlamps!)
+        // - Tube lights: centered at segment midpoint with range + halfLength
         const centerW = l0.xyz.toVar();
         const radius = l0.w.toVar();
-        If(l2.w.greaterThan(1.5).and(l2.w.lessThan(2.5)), () => {
+        If(l2.w.greaterThan(0.5).and(l2.w.lessThan(1.5)), () => {
+          const cosO = clamp(l3.y, 0.0, 0.999);
+          If(cosO.greaterThan(0.02), () => {
+            const sinO = sqrt(max(float(1.0).sub(cosO.mul(cosO)), float(0.0)));
+            const isWide = cosO.lessThan(0.70710678);
+            const offset = select(isWide, l0.w.mul(cosO), l0.w.div(cosO.mul(2.0)));
+            const coneR = select(isWide, l0.w.mul(sinO), offset);
+            centerW.assign(l0.xyz.add(l2.xyz.mul(offset)));
+            radius.assign(coneR.add(0.25));
+          });
+        }).ElseIf(l2.w.greaterThan(1.5).and(l2.w.lessThan(2.5)), () => {
           const mid = l0.xyz.add(l2.xyz).mul(0.5);
           const halfLen = length(l2.xyz.sub(l0.xyz)).mul(0.5);
           centerW.assign(mid);

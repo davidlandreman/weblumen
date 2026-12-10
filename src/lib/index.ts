@@ -36,4 +36,5 @@ export {
   LUMEN_RENDER_MODE_TO_INT,
   LUMEN_VIZ_MODE_TO_INT,
 } from './gpu/HybridCompositeGraph.js';
+export { AutoExposurePipeline } from './gpu/AutoExposurePipeline.js';
 export { WebLumenSystem } from './runtime/WebLumenSystem.js';

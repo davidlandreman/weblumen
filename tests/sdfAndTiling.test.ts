@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   LIGHT_VEC4_STRIDE,
   LightRegistry,
+  MAX_LIGHTS_PER_TILE,
   PROXY_VEC4_STRIDE,
   ProxyRegistry,
   WebLumenBudgetController,
@@ -226,5 +227,35 @@ describe('ProxyRegistry, LightRegistry, Sky & Adaptive Budget', () => {
       budget.recordFrame(t);
     }
     expect(budget.activeTier).toBe('low');
+  });
+
+  it('prioritizes camera-nearest lights when exceeding per-tile budget so foreground beams never drop', () => {
+    expect(MAX_LIGHTS_PER_TILE).toBe(64);
+    const registry = new LightRegistry();
+    const manyLights = [];
+    // Push 80 distant streetlamps first (100m..180m away)
+    for (let i = 0; i < 80; i++) {
+      manyLights.push({
+        id: `far_${i}`,
+        kind: 'spot' as const,
+        position: [0, 6, -(100 + i)] as const,
+        directionOrEnd: [0, -1, 0] as const,
+        color: [1, 0.9, 0.7] as const,
+        intensity: 15,
+        range: 18,
+      });
+    }
+    // Push a close foreground car headlight LAST (6m from camera)
+    manyLights.push({
+      id: 'near_headlight',
+      kind: 'spot' as const,
+      position: [0, 1, -6] as const,
+      directionOrEnd: [0, -0.14, -1] as const,
+      color: [1, 0.96, 0.87] as const,
+      intensity: 200,
+      range: 34,
+    });
+    registry.setLights(manyLights, new THREE.Vector3(0, 5, 0));
+    expect(registry.lights[0]?.id).toBe('near_headlight');
   });
 });

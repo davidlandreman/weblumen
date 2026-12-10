@@ -115,6 +115,7 @@ export interface HybridCompositeHandle {
     readonly uFogNear: any;
     readonly uFogFar: any;
     readonly uFogDensity: any;
+    readonly uAutoExposureEnabled: any;
   };
 }
 
@@ -123,13 +124,14 @@ const MAX_TOTAL_TILES = MAX_SCREEN_TILES_X * MAX_SCREEN_TILES_Y;
 /**
  * Builds the unified TSL `PostProcessing` MRT Hybrid Composite node graph for WebLumen:
  *  - 4 lean HalfFloat MRT attachments (`output`, `albedoMetal`, `normalRough`, `velocity`) + depth
- *  - 6 read-only storage buffers (<= WebGPU 8-buffer limit!):
+ *  - 7 read-only storage buffers (<= WebGPU 8-buffer limit!):
  *      1. `rcShBuffer` (Cascade 0 L1 SH + sky visibility)
  *      2. `voxelSdfBuffer` (exact 3D world SDF)
  *      3. `voxelRadianceBuffer` (lit multi-bounce 3D world radiance)
  *      4. `lightBuffer` (dynamic point/spot/tube/rect lights)
  *      5. `tileLightIndicesBuffer` (16x16 tile active light list)
  *      6. `tileLightCountsBuffer` (16x16 tile light count)
+ *      7. `exposureBuffer` (1-element GPU eye-adaptation state)
  */
 export function buildHybridCompositeGraph(
   scene: THREE.Scene,
@@ -141,6 +143,7 @@ export function buildHybridCompositeGraph(
     lightBuffer: StorageBufferAttribute;
     tileLightIndicesBuffer: StorageBufferAttribute;
     tileLightCountsBuffer: StorageBufferAttribute;
+    exposureBuffer: StorageBufferAttribute;
   },
   worldUniforms: WorldVolumeUniforms,
   sky: DynamicSkyUniforms,
@@ -208,6 +211,7 @@ export function buildHybridCompositeGraph(
     MAX_TOTAL_TILES * MAX_LIGHTS_PER_TILE
   ).toReadOnly();
   const tileCountsRO = storage(buffers.tileLightCountsBuffer, 'uint', MAX_TOTAL_TILES).toReadOnly();
+  const exposureRO = storage(buffers.exposureBuffer, 'vec4', 1).toReadOnly();
 
   const uniforms = {
     uProjMatrix: uniform(new THREE.Matrix4()),
@@ -235,6 +239,7 @@ export function buildHybridCompositeGraph(
     uFogNear: uniform(260.0),
     uFogFar: uniform(780.0),
     uFogDensity: uniform(0.0),
+    uAutoExposureEnabled: uniform(1.0),
   };
 
   const u = worldUniforms;
@@ -729,7 +734,7 @@ export function buildHybridCompositeGraph(
         const rawWide = clamp(occAccum.div(sampleWeightSum).mul(1.85), 0.0, 0.9);
         const tightAo = float(1.0).sub(rawTight.mul(uniforms.uScreenSpaceStrength).mul(0.85));
         const wideAo = float(1.0).sub(rawWide.mul(uniforms.uScreenSpaceStrength));
-        ssAo.assign(clamp(tightAo.mul(wideAo), 0.14, 1.0));
+        ssAo.assign(clamp(tightAo.mul(wideAo), 0.16, 1.0));
         ssGi.assign(giAccum.div(sampleWeightSum).mul(uniforms.uScreenSpaceStrength));
 
         // 2c. Screen-Space Sun Contact Shadows (short 7-step depth raymarch toward sun)
@@ -780,15 +785,20 @@ export function buildHybridCompositeGraph(
       const reflDirV = reflect(viewDirV.negate(), viewN);
       const f0 = mix(vec3(0.04), albedo, metal);
       const ndv = max(dot(worldN, viewDirW), float(0.045));
+      // Roughness-attenuated Schlick Fresnel (Lagarde / Frostbite PBR):
+      // Prevents matte concrete, brick & asphalt from turning into glossy grazing sky mirrors
+      // while preserving crisp Fresnel sheen on car clearcoat, glass & wet puddles!
+      const maxFresnel = max(vec3(float(1.0).sub(rough)), f0);
       const fresnel = f0.add(
-        vec3(1.0)
+        maxFresnel
           .sub(f0)
           .mul(pow(float(1.0).sub(ndv), float(5.0)))
           .mul(edgeSmooth)
       );
-      const glossWeight = pow(float(1.0).sub(rough), float(1.6)).mul(
-        mix(float(0.35), float(1.0), edgeSmooth)
-      );
+      const matteCut = smoothstep(0.92, 0.45, rough);
+      const glossWeight = pow(float(1.0).sub(rough), float(2.0))
+        .mul(mix(float(0.18), float(1.0), matteCut))
+        .mul(mix(float(0.35), float(1.0), edgeSmooth));
 
       If(isOff.not().and(uniforms.uReflectionIntensity.greaterThan(0.001)), () => {
         const ssrHit = float(0.0).toVar();
@@ -1114,7 +1124,15 @@ export function buildHybridCompositeGraph(
       outColor
     );
 
-    return vec4(max(composited, vec3(0.0)), float(1.0));
+    // Apply GPU Eye Adaptation (Auto-Exposure) cleanly on the final lit view before bloom & tonemapping
+    const liveExp = clamp(exposureRO.element(uint(0)).x, 0.65, 1.75);
+    const applyExp = uniforms.uVizMode
+      .equal(uint(0))
+      .and(uniforms.uRenderMode.notEqual(uint(3)))
+      .and(uniforms.uAutoExposureEnabled.greaterThan(0.5));
+    const exposed = select(applyExp, composited.mul(liveExp), composited);
+
+    return vec4(max(exposed, vec3(0.0)), float(1.0));
   })();
 
   // Subtle HDR bloom gated to genuine HDR emissives (threshold 1.35 prevents sunlit plaster glow)

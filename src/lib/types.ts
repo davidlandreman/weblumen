@@ -13,7 +13,7 @@ export const LIGHT_TILE_SIZE = 16;
 export const MAX_LUMEN_LIGHTS = 512;
 
 /** Maximum lights stored per 16x16 screen tile. */
-export const MAX_LIGHTS_PER_TILE = 32;
+export const MAX_LIGHTS_PER_TILE = 64;
 
 /** Maximum scene geometry proxies (OBBs / spheres) voxelized into the 3D SDF volume. */
 export const MAX_LUMEN_PROXIES = 1024;
@@ -202,6 +202,8 @@ export interface WebLumenOptions {
   directLightIntensity?: number;
   /** Subtle HDR bloom intensity (default 0.22; set 0 to disable). */
   bloomStrength?: number;
+  /** Enable smooth GPU Eye Adaptation / Auto-Exposure (default true). */
+  autoExposure?: boolean;
   /** Enable velocity-guided temporal stability (default true). */
   temporalStability?: boolean;
   /**

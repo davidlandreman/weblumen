@@ -43,10 +43,10 @@ const SKY_KEYFRAMES: readonly SkyKeyframe[] = [
     sunAzim: 0.68,
     sunColor: new THREE.Color('#fff5e3'),
     sunIntensity: 3.15,
-    zenith: new THREE.Color('#2560bd'),
+    zenith: new THREE.Color('#235ebc'),
     horizon: new THREE.Color('#9bc4e8'),
-    ground: new THREE.Color('#6d6253'),
-    skyIntensity: 0.6,
+    ground: new THREE.Color('#706556'),
+    skyIntensity: 0.58,
   },
   {
     hour: 12.5,
@@ -54,10 +54,10 @@ const SKY_KEYFRAMES: readonly SkyKeyframe[] = [
     sunAzim: 1.12,
     sunColor: new THREE.Color('#fff8ec'),
     sunIntensity: 3.45,
-    zenith: new THREE.Color('#1e58b8'),
-    horizon: new THREE.Color('#92bee6'),
-    ground: new THREE.Color('#736756'),
-    skyIntensity: 0.56,
+    zenith: new THREE.Color('#1f59b8'),
+    horizon: new THREE.Color('#94c0e6'),
+    ground: new THREE.Color('#756958'),
+    skyIntensity: 0.55,
   },
   {
     hour: 14.5,
@@ -65,10 +65,10 @@ const SKY_KEYFRAMES: readonly SkyKeyframe[] = [
     sunAzim: 1.54,
     sunColor: new THREE.Color('#fff1da'),
     sunIntensity: 3.05,
-    zenith: new THREE.Color('#2963bc'),
+    zenith: new THREE.Color('#2761bc'),
     horizon: new THREE.Color('#a4c8e8'),
-    ground: new THREE.Color('#6a5e4f'),
-    skyIntensity: 0.62,
+    ground: new THREE.Color('#6d6152'),
+    skyIntensity: 0.6,
   },
   {
     hour: 18.2,
@@ -199,7 +199,14 @@ export class DynamicSkyUniforms {
 
       const skyRad = base.mul(this.uSkyIntensity).add(this.uSunColor.mul(sunTerm));
       if (!includeSunDisk) {
-        return skyRad;
+        // Chromatic adaptation balance for indirect GI sky rays:
+        // In linear HDR space a saturated azure zenith has ~34x more blue than red, which turns
+        // shaded street canyons electric cobalt. Gently temper chroma by 36% during bright daylight
+        // so shadows remain rich, crisp cool-steel daylight shade without washing out contrast.
+        const dayMaskGi = smoothstep(0.45, 1.8, this.uSunIntensity);
+        const skyLum = dot(skyRad, vec3(0.2126, 0.7152, 0.0722));
+        const neutralSky = vec3(skyLum);
+        return mix(skyRad, neutralSky, dayMaskGi.mul(0.36));
       }
 
       // Delicate high-altitude sunlit cirrus wisps on the background sky dome during daylight

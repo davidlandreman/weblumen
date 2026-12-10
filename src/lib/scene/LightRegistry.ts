@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { StorageBufferAttribute } from 'three/webgpu';
-import { MAX_LUMEN_LIGHTS, type LumenLight, type LumenLightKind } from '../types.js';
+import {
+  MAX_LIGHTS_PER_TILE,
+  MAX_LUMEN_LIGHTS,
+  type LumenLight,
+  type LumenLightKind,
+} from '../types.js';
 
 /**
  * Interleaved vec4 stride per dynamic light in `lightBuffer`:
@@ -57,8 +62,23 @@ export class LightRegistry {
     return this._lights;
   }
 
-  public setLights(lights: readonly LumenLight[]): void {
-    this._lights = lights.slice(0, MAX_LUMEN_LIGHTS);
+  public setLights(lights: readonly LumenLight[], cameraPos?: THREE.Vector3): void {
+    const list = lights.slice(0, MAX_LUMEN_LIGHTS);
+    // Prioritize lights nearest the camera whenever total lights exceed a single tile's budget,
+    // so foreground car headlights, taillights & nearby lamps never lose tile slots to distant lights.
+    if (cameraPos && list.length > MAX_LIGHTS_PER_TILE) {
+      const cx = cameraPos.x;
+      const cy = cameraPos.y;
+      const cz = cameraPos.z;
+      list.sort((a, b) => {
+        const [ax, ay, az] = readVec3(a.position, [0, 0, 0]);
+        const [bx, by, bz] = readVec3(b.position, [0, 0, 0]);
+        const da = Math.max(0, Math.hypot(ax - cx, ay - cy, az - cz) - a.range * 0.45);
+        const db = Math.max(0, Math.hypot(bx - cx, by - cy, bz - cz) - b.range * 0.45);
+        return da - db;
+      });
+    }
+    this._lights = list;
     this.syncToGPU();
   }
 

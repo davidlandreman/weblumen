@@ -26,6 +26,7 @@ import { LightRegistry } from '../scene/LightRegistry.js';
 import { WorldVoxelSDFPipeline } from '../gpu/WorldVoxelSDFPipeline.js';
 import { RadianceCascadePipeline } from '../gpu/RadianceCascadePipeline.js';
 import { TiledLightPipeline } from '../gpu/TiledLightPipeline.js';
+import { AutoExposurePipeline } from '../gpu/AutoExposurePipeline.js';
 import {
   LUMEN_RENDER_MODE_TO_INT,
   LUMEN_VIZ_MODE_TO_INT,
@@ -63,10 +64,13 @@ export class WebLumenSystem {
   private readonly _worldPipeline: WorldVoxelSDFPipeline;
   private readonly _rcPipeline: RadianceCascadePipeline;
   private readonly _tiledLightPipeline: TiledLightPipeline;
+  private readonly _autoExposurePipeline: AutoExposurePipeline;
   private readonly _composite: HybridCompositeHandle;
   private readonly _renderPipeline: RenderPipeline;
 
   private _enabled = true;
+  private _autoExposureEnabled = true;
+  private _lastExposureTimeMs = 0;
   private _hasRenderedOpaqueDepth = false;
   private _renderMode: LumenRenderMode;
   private _vizMode: LumenVizMode;
@@ -83,6 +87,7 @@ export class WebLumenSystem {
   private readonly _lastBakedGridMin = new THREE.Vector3();
   private readonly _lastBakedInvGridSize = new THREE.Vector3(1, 1, 1);
   private readonly _lastBakedCenter = new THREE.Vector3();
+  private readonly _tmpLightCamPos = new THREE.Vector3();
 
   private readonly _renderSize = new THREE.Vector2();
 
@@ -145,6 +150,8 @@ export class WebLumenSystem {
     );
 
     this._tiledLightPipeline = new TiledLightPipeline(this.lights.lightBuffer);
+    this._autoExposurePipeline = new AutoExposurePipeline();
+    this._autoExposureEnabled = options.autoExposure ?? true;
 
     this._composite = buildHybridCompositeGraph(
       scene,
@@ -156,11 +163,14 @@ export class WebLumenSystem {
         lightBuffer: this.lights.lightBuffer,
         tileLightIndicesBuffer: this._tiledLightPipeline.tileLightIndicesBuffer,
         tileLightCountsBuffer: this._tiledLightPipeline.tileLightCountsBuffer,
+        exposureBuffer: this._autoExposurePipeline.exposureBuffer,
       },
       this._worldPipeline.uniforms,
       this.sky,
       options.bloomStrength ?? 0.22
     );
+
+    this._composite.uniforms.uAutoExposureEnabled.value = this._autoExposureEnabled ? 1.0 : 0.0;
 
     this._composite.uniforms.uGiIntensity.value = options.giIntensity ?? 1.0;
     this._composite.uniforms.uReflectionIntensity.value = options.reflectionIntensity ?? 1.0;
@@ -246,7 +256,8 @@ export class WebLumenSystem {
 
   /** Replace the active set of dynamic analytic lights (point/spot/tube/rect). */
   public setLights(lights: readonly LumenLight[]): this {
-    this.lights.setLights(lights);
+    this.camera.getWorldPosition(this._tmpLightCamPos);
+    this.lights.setLights(lights, this._tmpLightCamPos);
     return this;
   }
 
@@ -356,6 +367,17 @@ export class WebLumenSystem {
 
   public setDirectLightIntensity(value: number): void {
     this._composite.uniforms.uDirectLightIntensity.value = Math.max(0, value);
+  }
+
+  /** Enable or disable smooth GPU Eye Adaptation (Auto-Exposure) for shaded vs sunlit views. */
+  public setAutoExposureEnabled(enabled: boolean): void {
+    this._autoExposureEnabled = enabled;
+    this._autoExposurePipeline.uEnabled.value = enabled ? 1.0 : 0.0;
+    this._composite.uniforms.uAutoExposureEnabled.value = enabled ? 1.0 : 0.0;
+  }
+
+  public isAutoExposureEnabled(): boolean {
+    return this._autoExposureEnabled;
   }
 
   public setScreenSpaceStrength(value: number): void {
@@ -606,6 +628,56 @@ export class WebLumenSystem {
     this.update();
     this._renderPipeline.render();
     this._hasRenderedOpaqueDepth = true;
+    this._dispatchAutoExposure();
+  }
+
+  private _dispatchAutoExposure(): void {
+    if (!this._autoExposureEnabled || this._renderMode === 'off') return;
+    const sp = this._composite?.scenePass;
+    const rt = sp?.renderTarget as THREE.RenderTarget | undefined;
+    const textures = (rt as any)?.textures as THREE.Texture[] | undefined;
+    const beautyTex =
+      (typeof sp?.getTexture === 'function' ? sp.getTexture('output') : null) ??
+      textures?.[0] ??
+      rt?.texture ??
+      null;
+    const albedoTex =
+      (typeof sp?.getTexture === 'function' ? sp.getTexture('albedoMetal') : null) ??
+      textures?.[1] ??
+      null;
+    const depthTex =
+      ((typeof sp?.getTexture === 'function' ? sp.getTexture('depth') : null) as
+        | THREE.Texture
+        | null) ??
+      ((rt?.depthTexture as THREE.Texture | null | undefined) ?? null);
+    if (!rt || !beautyTex || !albedoTex || !depthTex || rt.width <= 0 || rt.height <= 0) return;
+
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dt =
+      this._lastExposureTimeMs > 0
+        ? Math.max(0.001, Math.min(0.08, (nowMs - this._lastExposureTimeMs) * 0.001))
+        : 0.016;
+    this._lastExposureTimeMs = nowMs;
+
+    // Time-of-day aware eye adaptation range calibrated for real linear PBR luminances:
+    // - Bright sunlit midday views (avgLum ~0.11) settle at ~0.95x-1.0x (rich, crisp contrast!)
+    // - Zooming into deep building shadows (avgLum ~0.05) smoothly opens exposure up to ~1.52x!
+    // - Night stays tightly bounded (0.96x..1.06x) so evening/night mood is preserved cleanly.
+    const sunI = this._sunSkyState.sunIntensity;
+    const dayFactor = Math.max(0, Math.min(1, (sunI - 0.4) / 1.8));
+    this._autoExposurePipeline.uDt.value = dt;
+    this._autoExposurePipeline.uEnabled.value = 1.0;
+    this._autoExposurePipeline.uMinExposure.value = 0.96 + (0.86 - 0.96) * dayFactor;
+    this._autoExposurePipeline.uMaxExposure.value = 1.06 + (1.52 - 1.06) * dayFactor;
+    this._autoExposurePipeline.uKeyValue.value = 0.105;
+    this._autoExposurePipeline.uIndirectEstimate.value =
+      Math.max(0.05, this._sunSkyState.skyIntensity * (0.2 + 0.04 * dayFactor));
+
+    this._autoExposurePipeline.bindTextures(beautyTex, albedoTex, depthTex, rt.width, rt.height);
+    const computeNode = this._autoExposurePipeline.getComputeNode();
+    if (computeNode) {
+      this.renderer.compute([computeNode]);
+    }
   }
 
   /**
