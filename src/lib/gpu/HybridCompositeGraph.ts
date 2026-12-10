@@ -66,6 +66,7 @@ import { LIGHT_VEC4_STRIDE } from '../scene/LightRegistry.js';
 import type { DynamicSkyUniforms } from '../sky/DynamicSky.js';
 import type { WorldVolumeUniforms } from './WorldVoxelSDFPipeline.js';
 import {
+  createHairWboitPass,
   createSeparableSSSNode,
   type SeparableSSSNodeHandle,
   type SeparableSSSOptions,
@@ -160,19 +161,17 @@ export function buildHybridCompositeGraph(
   sssOptions?: SeparableSSSOptions & { enabled?: boolean }
 ): HybridCompositeHandle {
   const scenePass = pass(scene, camera);
-  // Render strictly opaque geometry into the lean G-buffer MRT so transparent overlays,
-  // glass, leaves, and grid lines never clobber opaque albedo/normal/roughness/velocity buffers!
+  // Render strictly opaque geometry into the 4-attachment G-buffer MRT (32 bytes/sample <= WebGPU limit)
+  // so transparent overlays, glass, leaves, and grid lines never clobber opaque G-buffer channels!
   scenePass.transparent = false;
-  const mrtOutputs: Record<string, any> = {
-    output,
-    albedoMetal: vec4(diffuseColor.rgb, metalness),
-    normalRough: vec4(normalView.xyz, roughness),
-    velocity,
-  };
-  if (sssOptions?.enabled) {
-    mrtOutputs.sssMask = vec4(0.0, 0.0, 0.0, 0.0);
-  }
-  scenePass.setMRT(mrt(mrtOutputs));
+  scenePass.setMRT(
+    mrt({
+      output,
+      albedoMetal: vec4(diffuseColor.rgb, metalness),
+      normalRough: vec4(normalView.xyz, roughness),
+      velocity,
+    })
+  );
 
   // Dedicated transparent overlay pass sharing the exact opaque depth buffer (zero extra depth pass)
   const transparentPass = pass(scene, camera, {
@@ -207,6 +206,14 @@ export function buildHybridCompositeGraph(
   const velocityTex = scenePass.getTextureNode('velocity');
   const depthTex = scenePass.getTextureNode('depth');
   const transparentTex = transparentPass.getTextureNode('output');
+
+  // Single-pass exact log-transmittance WBOIT hair pass (renders silky translucent strands over WebLumen GI!)
+  const hairOit = createHairWboitPass(
+    scene,
+    camera,
+    scenePass.renderTarget.depthTexture,
+    transparentPass,
+  );
 
   // 6 read-only storage buffers (comfortably <= WebGPU's 8-storage-buffer-per-stage limit!)
   const rcShRO = storage(buffers.rcShBuffer, 'vec4', RC3D_C0_PROBE_COUNT * 4).toReadOnly();
@@ -1237,31 +1244,38 @@ export function buildHybridCompositeGraph(
       .and(uniforms.uAutoExposureEnabled.greaterThan(0.5));
     const exposed = select(applyExp, composited.mul(liveExp), composited);
 
-    return vec4(max(exposed, vec3(0.0)), float(1.0));
+    // Preserve opaque skin SSSSS alpha tag from `beauty.a` when screen-space SSS is enabled
+    const outAlpha = sssOptions?.enabled ? beauty.a : float(1.0);
+    return vec4(max(exposed, vec3(0.0)), outAlpha);
   })();
 
   // Materialize the heavy hybrid composite ONCE per frame into a HalfFloat RTT texture.
-  // Passing the raw Fn() directly into both `bloom()` and `select(..., composite + bloom, composite)`
-  // would inline the entire lighting shader 3x (once at half-res inside Bloom high-pass with
-  // mismatched screenCoordinate, and TWICE inside SMAA's pre-AA shader, exceeding 340 KB WGSL and
-  // triggering Apple Metal shader miscompilation at dusk/night).
   const compositeTex = convertToTexture(compositeNode, null, null, { depthBuffer: false });
 
-  // Optional 2-pass Jimenez Separable Screen-Space Subsurface Scattering (only on skin-tagged MRT pixels)
+  // Optional 2-pass Jimenez Separable Screen-Space Subsurface Scattering (zero extra MRT attachments!)
   let sssHandle: SeparableSSSNodeHandle | undefined;
   let postSssTex: any = compositeTex;
   if (sssOptions?.enabled) {
-    const sssMaskTex = scenePass.getTextureNode('sssMask');
-    sssHandle = createSeparableSSSNode(compositeTex, depthTex, sssMaskTex, sssOptions);
+    sssHandle = createSeparableSSSNode(compositeTex, depthTex, sssOptions);
     postSssTex = convertToTexture(sssHandle.outputNode, null, null, { depthBuffer: false });
   }
 
+  // Composite WBOIT hair cleanly AFTER skin SSSSS (so hair strands remain razor-crisp and silky!)
+  const hairComposited = Fn(() => {
+    const base = postSssTex.sample(screenUV);
+    const showHair = uniforms.uVizMode.equal(uint(0)).or(uniforms.uVizMode.equal(uint(1)));
+    const withHair = hairOit.compositeOver(base.rgb, screenUV);
+    const hairRgb: any = select(showHair, withHair, base.rgb);
+    return vec4(hairRgb, float(1.0));
+  })();
+  const postHairTex = convertToTexture(hairComposited, null, null, { depthBuffer: false });
+
   // Subtle HDR bloom gated to genuine HDR emissives (threshold 1.35 prevents sunlit plaster glow)
-  const bloomNode = bloom(postSssTex, bloomStrength, 0.42, 1.35);
+  const bloomNode = bloom(postHairTex, bloomStrength, 0.42, 1.35);
   const preAaOutput = select(
     uniforms.uVizMode.equal(uint(0)).and(uniforms.uRenderMode.notEqual(uint(3))),
-    vec4(postSssTex.rgb.add(bloomNode.rgb), float(1.0)),
-    postSssTex
+    vec4(postHairTex.rgb.add(bloomNode.rgb), float(1.0)),
+    postHairTex
   );
   // Full-scene SMAA 1x anti-aliasing restores crisp diagonal silhouettes after offscreen MRT pass
   const finalOutput = smaa(preAaOutput);

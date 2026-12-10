@@ -37,4 +37,13 @@ export {
   LUMEN_VIZ_MODE_TO_INT,
 } from './gpu/HybridCompositeGraph.js';
 export { AutoExposurePipeline } from './gpu/AutoExposurePipeline.js';
+export {
+  SSSSS_SKIN_KERNEL,
+  ScreenSpaceSSSPipeline,
+  createSeparableSSSNode,
+} from './gpu/ScreenSpaceSSSNode.js';
+export type {
+  SeparableSSSNodeHandle,
+  SeparableSSSOptions,
+} from './gpu/ScreenSpaceSSSNode.js';
 export { WebLumenSystem } from './runtime/WebLumenSystem.js';
