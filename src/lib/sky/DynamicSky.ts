@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Fn, clamp, cos, dot, float, max, mix, pow, sin, smoothstep, uniform, vec3 } from 'three/tsl';
+import { Fn, clamp, cos, dot, float, max, mix, pow, select, sin, smoothstep, uniform, vec3 } from 'three/tsl';
 import type { LumenSunSkyState } from '../types.js';
 
 interface SkyKeyframe {
@@ -181,7 +181,12 @@ export class DynamicSkyUniforms {
     const evalFn = Fn(([d]: [any]) => {
       const up = clamp(d.y, -1.0, 1.0);
       // Physical Rayleigh airmass gradient brings rich azure zenith lower toward the skyline
-      const skyGrad = pow(clamp(up, 0.0, 1.0), float(0.62));
+      const upPos = clamp(up, 0.0, 1.0);
+      const skyGrad = select(
+        upPos.greaterThan(1e-5),
+        pow(max(upPos, float(1e-5)), float(0.62)),
+        float(0.0)
+      );
       const upperSky = mix(this.uSkyHorizon, this.uSkyZenith, skyGrad);
       const lowerSky = mix(
         this.uSkyHorizon.mul(0.5),
@@ -192,10 +197,22 @@ export class DynamicSkyUniforms {
 
       // Mie forward scattering halo around sun (warm glow at sunset, crisp aura at noon)
       const sunCos = max(dot(d, this.uSunDir), float(0.0));
-      const halo = pow(sunCos, float(10.0)).mul(0.24).mul(this.uSunIntensity.mul(0.38));
-      const sunTerm = includeSunDisk
-        ? halo.add(pow(sunCos, float(260.0)).mul(this.uSunIntensity).mul(1.8))
-        : halo;
+      const safeSunCos = max(sunCos, float(1e-5));
+      const halo = select(
+        sunCos.greaterThan(1e-4),
+        pow(safeSunCos, float(10.0)),
+        float(0.0)
+      )
+        .mul(0.24)
+        .mul(this.uSunIntensity.mul(0.38));
+      const sunDisk = select(
+        sunCos.greaterThan(0.9),
+        pow(safeSunCos, float(260.0)),
+        float(0.0)
+      )
+        .mul(this.uSunIntensity)
+        .mul(1.8);
+      const sunTerm = includeSunDisk ? halo.add(sunDisk) : halo;
 
       const skyRad = base.mul(this.uSkyIntensity).add(this.uSunColor.mul(sunTerm));
       if (!includeSunDisk) {
@@ -211,7 +228,9 @@ export class DynamicSkyUniforms {
 
       // Delicate high-altitude sunlit cirrus wisps on the background sky dome during daylight
       const dayMask = smoothstep(0.45, 1.6, this.uSunIntensity);
-      const elevFade = smoothstep(0.05, 0.28, up).mul(smoothstep(0.98, 0.55, up));
+      const elevFade = smoothstep(0.05, 0.28, up).mul(
+        float(1.0).sub(smoothstep(0.55, 0.98, up))
+      );
       const domeScale = float(1.0).div(max(up, float(0.08)).add(0.16));
       const cx = d.x.mul(domeScale);
       const cz = d.z.mul(domeScale);

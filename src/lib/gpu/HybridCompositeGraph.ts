@@ -6,6 +6,7 @@ import {
   Loop,
   abs,
   clamp,
+  convertToTexture,
   cos,
   dFdx,
   dFdy,
@@ -64,6 +65,11 @@ import { RC3D_C0_PROBE_COUNT, RC3D_CASCADES, evaluateL1SHChannelTSL } from '../m
 import { LIGHT_VEC4_STRIDE } from '../scene/LightRegistry.js';
 import type { DynamicSkyUniforms } from '../sky/DynamicSky.js';
 import type { WorldVolumeUniforms } from './WorldVoxelSDFPipeline.js';
+import {
+  createSeparableSSSNode,
+  type SeparableSSSNodeHandle,
+  type SeparableSSSOptions,
+} from './ScreenSpaceSSSNode.js';
 
 export const LUMEN_RENDER_MODE_TO_INT: Record<LumenRenderMode, number> = {
   hybrid: 0,
@@ -89,6 +95,7 @@ export interface HybridCompositeHandle {
   readonly transparentPass: any;
   readonly outputNode: any;
   readonly bloomNode: any;
+  readonly sssHandle?: SeparableSSSNodeHandle;
   readonly uniforms: {
     readonly uProjMatrix: any;
     readonly uProjMatrixInv: any;
@@ -147,20 +154,23 @@ export function buildHybridCompositeGraph(
   },
   worldUniforms: WorldVolumeUniforms,
   sky: DynamicSkyUniforms,
-  bloomStrength = 0.22
+  bloomStrength = 0.22,
+  sssOptions?: SeparableSSSOptions & { enabled?: boolean }
 ): HybridCompositeHandle {
   const scenePass = pass(scene, camera);
-  // Render strictly opaque geometry into the 4-attachment G-buffer MRT so transparent overlays,
+  // Render strictly opaque geometry into the lean G-buffer MRT so transparent overlays,
   // glass, leaves, and grid lines never clobber opaque albedo/normal/roughness/velocity buffers!
   scenePass.transparent = false;
-  scenePass.setMRT(
-    mrt({
-      output,
-      albedoMetal: vec4(diffuseColor.rgb, metalness),
-      normalRough: vec4(normalView.xyz, roughness),
-      velocity,
-    })
-  );
+  const mrtOutputs: Record<string, any> = {
+    output,
+    albedoMetal: vec4(diffuseColor.rgb, metalness),
+    normalRough: vec4(normalView.xyz, roughness),
+    velocity,
+  };
+  if (sssOptions?.enabled) {
+    mrtOutputs.sssMask = vec4(0.0, 0.0, 0.0, 0.0);
+  }
+  scenePass.setMRT(mrt(mrtOutputs));
 
   // Dedicated transparent overlay pass sharing the exact opaque depth buffer (zero extra depth pass)
   const transparentPass = pass(scene, camera, {
@@ -254,14 +264,7 @@ export function buildHybridCompositeGraph(
     return gz.mul(uint(VOXEL_DIM_Y)).add(gy).mul(uint(VOXEL_DIM_X)).add(gx);
   };
 
-  const clampIntToUint = (v: any, maxVal: number) =>
-    uint(
-      select(
-        v.lessThan(int(0)),
-        int(0),
-        select(v.greaterThan(int(maxVal)), int(maxVal), v)
-      )
-    );
+  const clampIntToUint = (v: any, maxVal: number) => uint(clamp(float(v), 0.0, float(maxVal)));
 
   // Helper: fetch exact voxel SDF at integer coordinate (clamped)
   const fetchSdfInt = (ix: any, iy: any, iz: any) => {
@@ -340,15 +343,6 @@ export function buildHybridCompositeGraph(
     return vec4(blended.xyz.div(max(blended.w, float(0.15))), blended.w);
   };
 
-  // Helper: fetch one L1 SH coefficient vec4 (slot 0..3) at Cascade 0 integer probe (px, py, pz)
-  const fetchSh = (px: any, py: any, pz: any, slot: number) => {
-    const cx = clampIntToUint(px, c0.probesX - 1);
-    const cy = clampIntToUint(py, c0.probesY - 1);
-    const cz = clampIntToUint(pz, c0.probesZ - 1);
-    const pIdx = cz.mul(uint(c0.probesY)).add(cy).mul(uint(c0.probesX)).add(cx);
-    return rcShRO.element(pIdx.mul(uint(4)).add(uint(slot)));
-  };
-
   // Helper: visibility-weighted trilinear sample of Cascade 0 L1 SH (all 4 slots together),
   // automatically excluding probes trapped inside solid buildings (`probeValid` in shX.w)
   // so exterior walls never suffer dark probe-inside-geometry leaking!
@@ -386,13 +380,17 @@ export function buildHybridCompositeGraph(
 
     for (let c = 0; c < 8; c++) {
       const [cx, cy, cz, triW] = corners[c];
-      const s1 = fetchSh(cx, cy, cz, 1);
+      const ux = clampIntToUint(cx, c0.probesX - 1);
+      const uy = clampIntToUint(cy, c0.probesY - 1);
+      const uz = clampIntToUint(cz, c0.probesZ - 1);
+      const baseIdx = uz.mul(uint(c0.probesY)).add(uy).mul(uint(c0.probesX)).add(ux).mul(uint(4));
+      const s1 = rcShRO.element(baseIdx.add(uint(1)));
       const validW = mix(float(0.015), float(1.0), clamp(s1.w, 0.0, 1.0));
       const w = triW.mul(validW);
-      sh0Sum.addAssign(fetchSh(cx, cy, cz, 0).mul(w));
+      sh0Sum.addAssign(rcShRO.element(baseIdx).mul(w));
       shXSum.addAssign(s1.xyz.mul(w));
-      shYSum.addAssign(fetchSh(cx, cy, cz, 2).xyz.mul(w));
-      shZSum.addAssign(fetchSh(cx, cy, cz, 3).xyz.mul(w));
+      shYSum.addAssign(rcShRO.element(baseIdx.add(uint(2))).xyz.mul(w));
+      shZSum.addAssign(rcShRO.element(baseIdx.add(uint(3))).xyz.mul(w));
       wSum.addAssign(w);
     }
 
@@ -438,7 +436,9 @@ export function buildHybridCompositeGraph(
         // Smooth cone radius grows softly with distance from the surface, tapering back near the emitter
         const coneR = max(minVox.mul(0.55), min(t, maxDist.sub(t)).mul(0.28));
         // Fade gently at both ends so the receiver wall & light fixture never self-occlude
-        const endFade = smoothstep(0.0, 0.24, uFrac).mul(smoothstep(1.0, 0.78, uFrac));
+        const endFade = smoothstep(0.0, 0.24, uFrac).mul(
+          float(1.0).sub(smoothstep(0.78, 1.0, uFrac))
+        );
         // Continuous smooth occlusion inside the cone (0 = blocked, 1 = clear)
         const clearFactor = smoothstep(minVox.mul(0.18), minVox.mul(0.18).add(coneR), d);
         const occ = float(1.0).sub(clearFactor).mul(endFade);
@@ -765,14 +765,14 @@ export function buildHybridCompositeGraph(
                 const zDiff = hitView.z.sub(pView.z);
                 const thickness = max(float(0.16), t.mul(0.62));
                 const hitWeight = smoothstep(0.022, 0.065, zDiff).mul(
-                  smoothstep(thickness, thickness.mul(0.45), zDiff)
+                  float(1.0).sub(smoothstep(thickness.mul(0.45), thickness, zDiff))
                 );
                 const endFade = float(1.0).sub(frac.mul(0.4));
                 maxContactHit.assign(max(maxContactHit, hitWeight.mul(endFade)));
               });
             });
           });
-          const distFade = smoothstep(95.0, 32.0, viewDistFog);
+          const distFade = float(1.0).sub(smoothstep(32.0, 95.0, viewDistFog));
           const grazingFade = smoothstep(0.04, 0.22, sunNdl);
           const shadowStrength = maxContactHit.mul(distFade).mul(grazingFade).mul(0.68);
           contactShadow.assign(float(1.0).sub(shadowStrength));
@@ -789,14 +789,18 @@ export function buildHybridCompositeGraph(
       // Prevents matte concrete, brick & asphalt from turning into glossy grazing sky mirrors
       // while preserving crisp Fresnel sheen on car clearcoat, glass & wet puddles!
       const maxFresnel = max(vec3(float(1.0).sub(rough)), f0);
+      const omNdv = clamp(float(1.0).sub(ndv), 0.0, 1.0);
+      const omNdv2 = omNdv.mul(omNdv);
       const fresnel = f0.add(
         maxFresnel
           .sub(f0)
-          .mul(pow(float(1.0).sub(ndv), float(5.0)))
+          .mul(omNdv2.mul(omNdv2).mul(omNdv))
           .mul(edgeSmooth)
       );
-      const matteCut = smoothstep(0.92, 0.45, rough);
-      const glossWeight = pow(float(1.0).sub(rough), float(2.0))
+      const matteCut = float(1.0).sub(smoothstep(0.45, 0.92, rough));
+      const oneMinusRough = clamp(float(1.0).sub(rough), 0.0, 1.0);
+      const glossWeight = oneMinusRough
+        .mul(oneMinusRough)
         .mul(mix(float(0.18), float(1.0), matteCut))
         .mul(mix(float(0.35), float(1.0), edgeSmooth));
 
@@ -866,11 +870,13 @@ export function buildHybridCompositeGraph(
                   const finalHitView = getViewPosition(finalUv, finalDepth, uniforms.uProjMatrixInv);
                   const finalZDiff = abs(finalHitView.z.sub(finalRayView.z));
                   const maxRefineErr = max(float(0.35), thickness);
-                  const thicknessFade = smoothstep(maxRefineErr, maxRefineErr.mul(0.25), finalZDiff);
+                  const thicknessFade = float(1.0).sub(
+                    smoothstep(maxRefineErr.mul(0.25), maxRefineErr, finalZDiff)
+                  );
 
                   // Reject strong back-face hits when rays graze behind thin moving geometry
                   const hitN = normalize(normalRoughTex.sample(finalUv).xyz);
-                  const facingFade = smoothstep(0.45, -0.05, dot(reflDirV, hitN));
+                  const facingFade = float(1.0).sub(smoothstep(-0.05, 0.45, dot(reflDirV, hitN)));
 
                   const edgeFade = smoothstep(
                     0.0,
@@ -880,7 +886,7 @@ export function buildHybridCompositeGraph(
                       min(finalUv.y, float(1.0).sub(finalUv.y))
                     )
                   );
-                  const roughFade = smoothstep(0.62, 0.14, rough);
+                  const roughFade = float(1.0).sub(smoothstep(0.14, 0.62, rough));
                   const conf = edgeFade.mul(roughFade).mul(thicknessFade).mul(facingFade);
                   If(conf.greaterThan(0.02), () => {
                     ssrColor.assign(beautyTex.sample(finalUv).rgb);
@@ -978,8 +984,10 @@ export function buildHybridCompositeGraph(
             const ndl = max(dot(worldN, L), float(0.0));
 
             If(ndl.greaterThan(0.001), () => {
-              const normDist = clamp(dist.div(lRange), 0.0, 1.0);
-              const winAtten = pow(float(1.0).sub(normDist.mul(normDist)), float(2.0));
+              const normDist = clamp(dist.div(max(lRange, float(0.01))), 0.0, 1.0);
+              // Use algebraic squaring instead of pow(0, 2) which yields NaN at dist == lRange in WGSL/Metal!
+              const distFalloff = max(float(1.0).sub(normDist.mul(normDist)), float(0.0));
+              const winAtten = distFalloff.mul(distFalloff);
               const invDist = float(1.0).div(distSq.add(lRad.mul(lRad)).add(0.15));
 
               const cone = float(1.0).toVar();
@@ -1005,9 +1013,12 @@ export function buildHybridCompositeGraph(
 
                 // GGX Cook-Torrance specular (using Karis representative point for tube lights!) + Lambert diffuse
                 const toLSpec = lPosSpec.sub(worldPos);
-                const Lspec = normalize(toLSpec);
+                const toLSpecLen = max(length(toLSpec), float(1e-4));
+                const Lspec = toLSpec.div(toLSpecLen);
                 const ndlSpec = max(dot(worldN, Lspec), float(0.001));
-                const H = normalize(Lspec.add(viewDirW));
+                const halfVec = Lspec.add(viewDirW);
+                const halfLen = max(length(halfVec), float(1e-4));
+                const H = halfVec.div(halfLen);
                 const ndh = max(dot(worldN, H), float(0.0));
                 const vdh = max(dot(viewDirW, H), float(0.0));
                 const denom = ndh.mul(ndh).mul(alpha2.sub(1.0)).add(1.0);
@@ -1015,7 +1026,9 @@ export function buildHybridCompositeGraph(
                 const k = rough.add(1.0).mul(rough.add(1.0)).mul(0.125);
                 const gV = ndv.div(ndv.mul(float(1.0).sub(k)).add(k));
                 const gL = ndlSpec.div(ndlSpec.mul(float(1.0).sub(k)).add(k));
-                const F = f0.add(vec3(1.0).sub(f0).mul(pow(float(1.0).sub(vdh), float(5.0))));
+                const omVdh = clamp(float(1.0).sub(vdh), 0.0, 1.0);
+                const omVdh2 = omVdh.mul(omVdh);
+                const F = f0.add(vec3(1.0).sub(f0).mul(omVdh2.mul(omVdh2).mul(omVdh)));
                 const spec = min(
                   F.mul(D).mul(gV).mul(gL).div(max(ndv.mul(ndlSpec).mul(4.0), float(0.06))),
                   vec3(6.0)
@@ -1135,12 +1148,28 @@ export function buildHybridCompositeGraph(
     return vec4(max(exposed, vec3(0.0)), float(1.0));
   })();
 
+  // Materialize the heavy hybrid composite ONCE per frame into a HalfFloat RTT texture.
+  // Passing the raw Fn() directly into both `bloom()` and `select(..., composite + bloom, composite)`
+  // would inline the entire lighting shader 3x (once at half-res inside Bloom high-pass with
+  // mismatched screenCoordinate, and TWICE inside SMAA's pre-AA shader, exceeding 340 KB WGSL and
+  // triggering Apple Metal shader miscompilation at dusk/night).
+  const compositeTex = convertToTexture(compositeNode, null, null, { depthBuffer: false });
+
+  // Optional 2-pass Jimenez Separable Screen-Space Subsurface Scattering (only on skin-tagged MRT pixels)
+  let sssHandle: SeparableSSSNodeHandle | undefined;
+  let postSssTex: any = compositeTex;
+  if (sssOptions?.enabled) {
+    const sssMaskTex = scenePass.getTextureNode('sssMask');
+    sssHandle = createSeparableSSSNode(compositeTex, depthTex, sssMaskTex, sssOptions);
+    postSssTex = convertToTexture(sssHandle.outputNode, null, null, { depthBuffer: false });
+  }
+
   // Subtle HDR bloom gated to genuine HDR emissives (threshold 1.35 prevents sunlit plaster glow)
-  const bloomNode = bloom(compositeNode, bloomStrength, 0.42, 1.35);
+  const bloomNode = bloom(postSssTex, bloomStrength, 0.42, 1.35);
   const preAaOutput = select(
     uniforms.uVizMode.equal(uint(0)).and(uniforms.uRenderMode.notEqual(uint(3))),
-    vec4(compositeNode.rgb.add(bloomNode.rgb), float(1.0)),
-    compositeNode
+    vec4(postSssTex.rgb.add(bloomNode.rgb), float(1.0)),
+    postSssTex
   );
   // Full-scene SMAA 1x anti-aliasing restores crisp diagonal silhouettes after offscreen MRT pass
   const finalOutput = smaa(preAaOutput);
@@ -1150,6 +1179,7 @@ export function buildHybridCompositeGraph(
     transparentPass,
     outputNode: finalOutput,
     bloomNode,
+    sssHandle,
     uniforms,
   };
 }

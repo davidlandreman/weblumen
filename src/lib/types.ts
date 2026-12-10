@@ -207,6 +207,16 @@ export interface WebLumenOptions {
   /** Enable velocity-guided temporal stability (default true). */
   temporalStability?: boolean;
   /**
+   * Enable 2-pass Jimenez Separable Screen-Space Subsurface Scattering (SSSSS) on skin-tagged
+   * pixels (`sssMask` MRT channel written by materials such as `websubstrate`'s skin BSDF).
+   * Default `false` (zero MRT overhead when unused).
+   */
+  enableScreenSpaceSSS?: boolean;
+  /** World-space SSSSS dermal scatter width in meters when `enableScreenSpaceSSS` is true (default `0.0085`). */
+  sssWidthMeters?: number;
+  /** SSSSS diffusion blend strength in `[0..1]` when `enableScreenSpaceSSS` is true (default `0.85`). */
+  sssStrength?: number;
+  /**
    * Amortize dynamic-proxy voxel/SDF refreshes every N frames when the world volume bounds
    * and static proxies have not changed (default 1; set 2–3 in large dynamic city scenes).
    */
@@ -237,4 +247,6 @@ export interface LumenPrewarmProgress {
   readonly stage: 'compute' | 'render';
   readonly completed: number;
   readonly total: number;
+  /** Optional granular render sub-phase (`scene_opaque` vs `scene_transparent`). */
+  readonly phase?: 'compute' | 'scene_opaque' | 'scene_transparent';
 }

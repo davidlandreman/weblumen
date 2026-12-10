@@ -167,7 +167,14 @@ export class WebLumenSystem {
       },
       this._worldPipeline.uniforms,
       this.sky,
-      options.bloomStrength ?? 0.22
+      options.bloomStrength ?? 0.22,
+      options.enableScreenSpaceSSS
+        ? {
+            enabled: true,
+            sssWidthMeters: options.sssWidthMeters,
+            sssStrength: options.sssStrength,
+          }
+        : undefined
     );
 
     this._composite.uniforms.uAutoExposureEnabled.value = this._autoExposureEnabled ? 1.0 : 0.0;
@@ -437,7 +444,7 @@ export class WebLumenSystem {
       }
     }
 
-    onProgress?.({ stage: 'render', completed: 0, total: 1 });
+    onProgress?.({ stage: 'render', phase: 'scene_opaque', completed: 0, total: 1 });
     if (typeof anyRenderer.compileAsync === 'function') {
       const scenePass = this._composite.scenePass;
       const transparentPass = this._composite.transparentPass;
@@ -445,16 +452,83 @@ export class WebLumenSystem {
       for (const provider of webniteProviders) {
         provider.setPrewarmVisible?.(true);
       }
+      const tmpSize = new THREE.Vector2();
+      const compileFilteredPassAsync = async (
+        passNode: any,
+        opaqueEnabled: boolean,
+        transparentEnabled: boolean,
+        phase: 'scene_opaque' | 'scene_transparent'
+      ): Promise<void> => {
+        if (!passNode) return;
+        const prevRenderTarget = anyRenderer.getRenderTarget?.() ?? null;
+        const prevMRT = anyRenderer.getMRT?.() ?? null;
+        const prevContextNode = anyRenderer.contextNode;
+        const prevOpaque = anyRenderer.opaque;
+        const prevTransparent = anyRenderer.transparent;
+        try {
+          if (passNode.renderTarget) {
+            passNode.renderTarget.samples =
+              passNode.options?.samples === undefined
+                ? anyRenderer.samples
+                : passNode.options.samples;
+          }
+          if (
+            typeof anyRenderer.getDrawingBufferSize === 'function' &&
+            typeof passNode.setSize === 'function'
+          ) {
+            anyRenderer.getDrawingBufferSize(tmpSize);
+            passNode.setSize(tmpSize.width, tmpSize.height);
+          }
+          if (passNode.renderTarget && typeof anyRenderer.setRenderTarget === 'function') {
+            anyRenderer.setRenderTarget(passNode.renderTarget);
+          }
+          if (typeof anyRenderer.setMRT === 'function') {
+            anyRenderer.setMRT(passNode._mrt ?? null);
+          }
+          if (passNode.contextNode !== null && passNode.contextNode !== undefined) {
+            anyRenderer.contextNode =
+              typeof passNode._getContextNode === 'function'
+                ? passNode._getContextNode(this.renderer)
+                : passNode.contextNode;
+          }
+          // Three.js PassNode.compileAsync omits opaque/transparent flags & progress forwarding,
+          // which otherwise compiles every opaque mesh twice (once for MRT, once for transparentPass).
+          anyRenderer.opaque = opaqueEnabled;
+          anyRenderer.transparent = transparentEnabled;
+          await anyRenderer.compileAsync(
+            this.scene,
+            this.camera,
+            null,
+            (ev: { loaded?: number; total?: number }) => {
+              const total = Math.max(1, ev?.total ?? 1);
+              const loaded = Math.min(total, ev?.loaded ?? 0);
+              onProgress?.({ stage: 'render', phase, completed: loaded, total });
+            }
+          );
+        } finally {
+          anyRenderer.opaque = prevOpaque;
+          anyRenderer.transparent = prevTransparent;
+          if (typeof anyRenderer.setRenderTarget === 'function') {
+            anyRenderer.setRenderTarget(prevRenderTarget);
+          }
+          if (typeof anyRenderer.setMRT === 'function') {
+            anyRenderer.setMRT(prevMRT);
+          }
+          anyRenderer.contextNode = prevContextNode;
+        }
+      };
       try {
-        // Use PassNode.compileAsync to precompile every scene + 0-instance Webnite batch
-        // against the exact MRT render target (matching samples, formats, and MRT layout!)
-        if (typeof scenePass?.compileAsync === 'function') {
-          await scenePass.compileAsync(this.renderer);
+        // 1. Opaque MRT G-buffer pass (skip transparent meshes)
+        if (scenePass) {
+          await compileFilteredPassAsync(scenePass, true, false, 'scene_opaque');
         } else {
           await anyRenderer.compileAsync(this.scene, this.camera);
         }
-        if (typeof transparentPass?.compileAsync === 'function') {
-          await transparentPass.compileAsync(this.renderer);
+        // 2. Transparent overlay pass (skip all opaque meshes & Webnite batches!)
+        if (transparentPass) {
+          onProgress?.({ stage: 'render', phase: 'scene_transparent', completed: 0, total: 1 });
+          await compileFilteredPassAsync(transparentPass, false, true, 'scene_transparent');
+          onProgress?.({ stage: 'render', phase: 'scene_transparent', completed: 1, total: 1 });
         }
       } finally {
         for (const provider of webniteProviders) {
@@ -462,7 +536,7 @@ export class WebLumenSystem {
         }
       }
     }
-    onProgress?.({ stage: 'render', completed: 1, total: 1 });
+    onProgress?.({ stage: 'render', phase: 'scene_transparent', completed: 1, total: 1 });
   }
 
   /**
@@ -506,6 +580,7 @@ export class WebLumenSystem {
     this.camera.getWorldPosition(this._composite.uniforms.uCameraPos.value as THREE.Vector3);
     this._composite.uniforms.uTilesX.value = this._tiledLightPipeline.tilesX;
     this._composite.uniforms.uTilesY.value = this._tiledLightPipeline.tilesY;
+    this._composite.sssHandle?.updateCamera(this.camera);
 
     // Sync scene.fog automatically so distant fogged geometry never glows through horizon fog
     const fog = this.scene.fog;

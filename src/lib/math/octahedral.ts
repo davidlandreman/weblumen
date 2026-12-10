@@ -204,7 +204,8 @@ export const evaluateL1SHChannelTSL = Fn(([r0In, r1, n]: [any, any, any]) => {
   const q = clamp(dotTerm.div(r1Len.add(1e-5)).mul(0.5).add(0.5), 0.0, 1.0);
   const p = float(1.0).add(ratio.mul(2.0));
   const a = float(1.0).sub(ratio).div(float(1.0).add(ratio));
-  const nonNeg = r0.mul(a.add(float(1.0).sub(a).mul(p.add(1.0)).mul(q.pow(p))));
+  const qPow = select(q.greaterThan(1e-5), max(q, float(1e-5)).pow(p), float(0.0));
+  const nonNeg = r0.mul(a.add(float(1.0).sub(a).mul(p.add(1.0)).mul(qPow)));
   const linearCap = max(r0.add(dotTerm), float(0.0)).mul(1.35).add(r0.mul(0.2));
   return max(float(0.0), nonNeg.min(linearCap));
 });

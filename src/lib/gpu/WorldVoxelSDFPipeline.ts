@@ -471,10 +471,9 @@ export class WorldVoxelSDFPipeline {
           If(distSq.lessThan(lRange.mul(lRange)), () => {
             const dist = sqrt(max(distSq, float(0.08)));
             const lDir = toL.div(dist);
-            const normDist = clamp(dist.div(lRange), 0.0, 1.0);
-            const atten = pow(float(1.0).sub(normDist.mul(normDist)), float(2.0)).div(
-              distSq.add(0.45)
-            );
+            const normDist = clamp(dist.div(max(lRange, float(0.01))), 0.0, 1.0);
+            const distFalloff = max(float(1.0).sub(normDist.mul(normDist)), float(0.0));
+            const atten = distFalloff.mul(distFalloff).div(distSq.add(0.45));
 
             const coneFactor = float(1.0).toVar();
             // Spot light cone attenuation
