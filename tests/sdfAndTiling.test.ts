@@ -302,4 +302,98 @@ describe('ProxyRegistry, LightRegistry, Sky & Adaptive Budget', () => {
     expect(lights.lightDataArray[2 * stride + 15]).toBeCloseTo(0.6, 5);
     expect(lights.lightDataArray[3 * stride + 15]).toBeCloseTo(2.0, 5);
   });
+
+  it('caches static-only Webnite providers and avoids redundant per-frame proxy rescans', () => {
+    const registry = new ProxyRegistry(64);
+    let staticRev = 1;
+    let enabled = true;
+    let hasDynamic = false;
+    let staticCalls = 0;
+    let dynamicCalls = 0;
+
+    const matStatic = new THREE.Matrix4().makeTranslation(4, 2, 0);
+    const matDyn = new THREE.Matrix4().makeTranslation(-3, 1, 2);
+    const mockProvider = {
+      getRevision: () => staticRev,
+      getStaticProxyRevision: () => staticRev,
+      hasDynamicProxyBatches: () => enabled && hasDynamic,
+      isEnabled: () => enabled,
+      getCoarseProxyBatches(filter: 'all' | 'static' | 'dynamic' = 'all') {
+        if (filter === 'static') {
+          staticCalls++;
+          return [
+            {
+              batchKey: 'static_arch',
+              localBounds: { cx: 0, cy: 0, cz: 0, radius: 1.5 },
+              coarseClusterBounds: [{ cx: 0, cy: 0, cz: 0, radius: 1.5 }],
+              albedoTint: new THREE.Color(0.8, 0.8, 0.8),
+              emissiveColor: new THREE.Color(0, 0, 0),
+              emissiveIntensity: 0,
+              useInstanceColor: false,
+              giProxy: true,
+              allStatic: true,
+              instances: [{ matrixWorld: matStatic, color: new THREE.Color(1, 1, 1), visible: true }],
+            },
+          ];
+        }
+        if (filter === 'dynamic') {
+          dynamicCalls++;
+          if (!hasDynamic) return [];
+          return [
+            {
+              batchKey: 'dyn_crate',
+              localBounds: { cx: 0, cy: 0, cz: 0, radius: 1.0 },
+              coarseClusterBounds: [{ cx: 0, cy: 0, cz: 0, radius: 1.0 }],
+              albedoTint: new THREE.Color(0.2, 0.8, 0.2),
+              emissiveColor: new THREE.Color(0, 0, 0),
+              emissiveIntensity: 0,
+              useInstanceColor: false,
+              giProxy: true,
+              allStatic: false,
+              instances: [{ matrixWorld: matDyn, color: new THREE.Color(1, 1, 1), visible: true }],
+            },
+          ];
+        }
+        return [];
+      },
+    };
+
+    const bounds = {
+      min: [-20, -2, -20] as const,
+      max: [20, 20, 20] as const,
+      voxelSize: [0.625, 0.916, 0.625] as const,
+    };
+
+    registry.attachWebnite(mockProvider);
+    expect(registry.hasDynamicSources()).toBe(false);
+    expect(registry.hasStaleWebniteStaticSources()).toBe(true);
+
+    // Initial sync extracts static batch once
+    expect(registry.syncToGPU(false, bounds)).toBe(true);
+    expect(staticCalls).toBe(1);
+    expect(dynamicCalls).toBe(0);
+    expect(registry.activeCount).toBe(1);
+    expect(registry.hasStaleWebniteStaticSources()).toBe(false);
+
+    // Subsequent sync with unchanged static revision & no dynamic sources is a complete no-op!
+    expect(registry.syncToGPU(false, bounds)).toBe(false);
+    expect(staticCalls).toBe(1);
+    expect(dynamicCalls).toBe(0);
+
+    // Enabling a dynamic batch re-scans ONLY the dynamic batch while reusing cached static proxies!
+    hasDynamic = true;
+    expect(registry.hasDynamicSources()).toBe(true);
+    expect(registry.syncToGPU(false, bounds)).toBe(true);
+    expect(staticCalls).toBe(1);
+    expect(dynamicCalls).toBe(1);
+    expect(registry.activeCount).toBe(2);
+
+    // Bumping static revision invalidates the static cache immediately
+    hasDynamic = false;
+    staticRev++;
+    expect(registry.hasStaleWebniteStaticSources()).toBe(true);
+    expect(registry.syncToGPU(false, bounds)).toBe(true);
+    expect(staticCalls).toBe(2);
+    expect(registry.activeCount).toBe(1);
+  });
 });

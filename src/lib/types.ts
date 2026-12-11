@@ -118,10 +118,14 @@ export interface LumenVolumeBounds {
  */
 export interface WebniteProxyProviderLike {
   getRevision(): number;
+  /** Optional static-only GI proxy revision (bumped only when static GI batches/enabled state change). */
+  getStaticProxyRevision?(): number;
+  /** Optional O(1) check whether any active GI-participating batch contains dynamic instances. */
+  hasDynamicProxyBatches?(): boolean;
   isEnabled(): boolean;
   /** Optional prewarm helper to reveal 0-instance Webnite batches during MRT shader compilation. */
   setPrewarmVisible?(visible: boolean): void;
-  getCoarseProxyBatches(): ReadonlyArray<{
+  getCoarseProxyBatches(filter?: 'all' | 'static' | 'dynamic'): ReadonlyArray<{
     readonly batchKey: string;
     readonly localBounds: { cx: number; cy: number; cz: number; radius: number };
     readonly coarseClusterBounds: ReadonlyArray<{
@@ -135,6 +139,7 @@ export interface WebniteProxyProviderLike {
     readonly emissiveIntensity: number;
     readonly useInstanceColor: boolean;
     readonly giProxy?: boolean;
+    readonly allStatic?: boolean;
     readonly instances: ReadonlyArray<{
       readonly matrixWorld: THREE.Matrix4;
       readonly color: THREE.Color;
@@ -219,6 +224,11 @@ export interface WebLumenOptions {
   bloomStrength?: number;
   /** Enable smooth GPU Eye Adaptation / Auto-Exposure (default true). */
   autoExposure?: boolean;
+  /**
+   * Amortize full-screen GPU auto-exposure luminance reduction every N frames with accumulated dt
+   * (default 4; frames 0–1 always run immediately so startup exposure settles instantaneously).
+   */
+  autoExposureInterval?: number;
   /** Enable velocity-guided temporal stability (default true). */
   temporalStability?: boolean;
   /**

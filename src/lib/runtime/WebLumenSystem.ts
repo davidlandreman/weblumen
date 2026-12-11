@@ -70,6 +70,9 @@ export class WebLumenSystem {
 
   private _enabled = true;
   private _autoExposureEnabled = true;
+  private _autoExposureInterval: number;
+  private _autoExposureFrameCounter = 0;
+  private _autoExposureAccumDt = 0;
   private _lastExposureTimeMs = 0;
   private _hasRenderedOpaqueDepth = false;
   private _renderMode: LumenRenderMode;
@@ -119,6 +122,7 @@ export class WebLumenSystem {
     this._renderMode = options.renderMode ?? 'hybrid';
     this._vizMode = options.visualizationMode ?? 'final';
     this._voxelUpdateInterval = Math.max(1, Math.round(options.voxelUpdateInterval ?? 1));
+    this._autoExposureInterval = Math.max(1, Math.round(options.autoExposureInterval ?? 4));
     this._directContactShadows = options.directContactShadows !== false;
     this._directContactShadowMaxDist = Math.max(0, options.directContactShadowMaxDist ?? 8.5);
 
@@ -701,7 +705,8 @@ export class WebLumenSystem {
     const computeQueue: any[] = [];
 
     // 1. Update world-space Voxel/SDF volume when static/bounds dirty OR on dynamic refresh cadence
-    const forceVoxel = this._worldVolumeDirty || this.proxies.isDirty;
+    const forceVoxel =
+      this._worldVolumeDirty || this.proxies.isDirty || this.proxies.hasStaleWebniteStaticSources();
     const dynamicVoxelDue =
       this.proxies.hasDynamicSources() && this._frameCounter % this._voxelUpdateInterval === 0;
     const needsVoxelUpdate = forceVoxel || dynamicVoxelDue;
@@ -827,11 +832,20 @@ export class WebLumenSystem {
     if (!rt || !beautyTex || !albedoTex || !depthTex || rt.width <= 0 || rt.height <= 0) return;
 
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const dt =
+    const frameDt =
       this._lastExposureTimeMs > 0
         ? Math.max(0.001, Math.min(0.08, (nowMs - this._lastExposureTimeMs) * 0.001))
         : 0.016;
     this._lastExposureTimeMs = nowMs;
+    this._autoExposureAccumDt = Math.min(0.25, this._autoExposureAccumDt + frameDt);
+
+    const exposureFrame = this._autoExposureFrameCounter++;
+    if (exposureFrame >= 2 && exposureFrame % this._autoExposureInterval !== 0) {
+      return;
+    }
+
+    const dt = Math.max(0.001, this._autoExposureAccumDt);
+    this._autoExposureAccumDt = 0;
 
     // Time-of-day aware eye adaptation range calibrated for real linear PBR luminances:
     // - Bright sunlit midday views (avgLum ~0.11) settle at ~0.95x-1.0x (rich, crisp contrast!)

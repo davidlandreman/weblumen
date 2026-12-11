@@ -211,6 +211,9 @@ export class ProxyRegistry {
   private readonly _dynamicProxies: LumenProxy[] = [];
   private readonly _dynamicObjects: Array<{ obj: THREE.Object3D; minExtent: number }> = [];
   private readonly _webniteProviders = new Set<WebniteProxyProviderLike>();
+  private _webniteStaticCache: LumenProxy[] = [];
+  private _webniteStaticCacheKey = '';
+  private _lastWebniteStaticStateKey = '';
 
   private _activeCount = 0;
   private _staticCount = 0;
@@ -318,12 +321,16 @@ export class ProxyRegistry {
   /** Attach a `WebniteSystem` (duck-typed) so its coarse root clusters automatically stamp into GI. */
   public attachWebnite(provider: WebniteProxyProviderLike): this {
     this._webniteProviders.add(provider);
+    this._webniteStaticCacheKey = '';
+    this._lastWebniteStaticStateKey = '';
     this._dirty = true;
     return this;
   }
 
   public detachWebnite(provider: WebniteProxyProviderLike): this {
     if (this._webniteProviders.delete(provider)) {
+      this._webniteStaticCacheKey = '';
+      this._lastWebniteStaticStateKey = '';
       this._dirty = true;
     }
     return this;
@@ -333,12 +340,44 @@ export class ProxyRegistry {
     return this._webniteProviders;
   }
 
+  private _computeWebniteStaticStateKey(): string {
+    if (this._webniteProviders.size === 0) return '';
+    let key = '';
+    for (const provider of this._webniteProviders) {
+      const enabled = provider.isEnabled() ? 1 : 0;
+      const rev =
+        typeof provider.getStaticProxyRevision === 'function'
+          ? provider.getStaticProxyRevision()
+          : provider.getRevision();
+      key += `${enabled}:${rev};`;
+    }
+    return key;
+  }
+
+  /**
+   * Returns `true` when any attached Webnite provider's static GI proxy revision or enabled
+   * state changed since the last `syncToGPU()`, allowing static-only scenes to re-voxelize
+   * immediately on edits while skipping redundant per-frame rescans in steady state.
+   */
+  public hasStaleWebniteStaticSources(): boolean {
+    if (this._webniteProviders.size === 0) return false;
+    return this._computeWebniteStaticStateKey() !== this._lastWebniteStaticStateKey;
+  }
+
   public hasDynamicSources(): boolean {
-    return (
-      this._dynamicObjects.length > 0 ||
-      this._dynamicProxies.length > 0 ||
-      this._webniteProviders.size > 0
-    );
+    if (this._dynamicObjects.length > 0 || this._dynamicProxies.length > 0) {
+      return true;
+    }
+    for (const provider of this._webniteProviders) {
+      if (!provider.isEnabled()) continue;
+      if (typeof provider.hasDynamicProxyBatches === 'function') {
+        if (provider.hasDynamicProxyBatches()) return true;
+      } else {
+        // Backward-compatible fallback for duck-typed providers without static/dynamic split
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -349,7 +388,8 @@ export class ProxyRegistry {
    * Returns `true` if GPU buffer contents were uploaded.
    */
   public syncToGPU(force = false, volumeBounds?: LumenVolumeBounds): boolean {
-    if (!force && !this._dirty && !this.hasDynamicSources()) {
+    const webniteStaticStale = this.hasStaleWebniteStaticSources();
+    if (!force && !this._dirty && !webniteStaticStale && !this.hasDynamicSources()) {
       return false;
     }
 
@@ -463,9 +503,10 @@ export class ProxyRegistry {
       });
     }
 
-    for (const provider of this._webniteProviders) {
-      if (!provider.isEnabled()) continue;
-      const batches = provider.getCoarseProxyBatches();
+    const extractWebniteBatches = (
+      batches: ReturnType<WebniteProxyProviderLike['getCoarseProxyBatches']>,
+      outList: LumenProxy[]
+    ): void => {
       for (const batch of batches) {
         if (batch.giProxy === false) continue;
         const lb = batch.localBounds;
@@ -516,7 +557,7 @@ export class ProxyRegistry {
             const b = batch.coarseClusterBounds.length === 1 ? batch.coarseClusterBounds[0] : lb;
             _tmpCenter.set(b.cx, b.cy, b.cz).applyMatrix4(inst.matrixWorld);
             const r = Math.max(b.radius * maxScale, 0.2);
-            dynCandidates.push({
+            outList.push({
               kind: 'sphere',
               center: [_tmpCenter.x, _tmpCenter.y, _tmpCenter.z],
               halfExtents: [r, r, r],
@@ -540,7 +581,7 @@ export class ProxyRegistry {
               ) {
                 continue;
               }
-              dynCandidates.push({
+              outList.push({
                 kind: 'sphere',
                 center: [_tmpCenter.x, _tmpCenter.y, _tmpCenter.z],
                 halfExtents: [r, r, r],
@@ -550,6 +591,45 @@ export class ProxyRegistry {
               });
             }
           }
+        }
+      }
+    };
+
+    if (this._webniteProviders.size > 0) {
+      const staticStateKey = this._computeWebniteStaticStateKey();
+      const volKey = hasVol
+        ? `${vMin[0].toFixed(2)},${vMin[1].toFixed(2)},${vMin[2].toFixed(2)}|${vMax[0].toFixed(2)},${vMax[1].toFixed(2)},${vMax[2].toFixed(2)}|${maxVox.toFixed(3)}`
+        : 'unbounded';
+      const fullStaticCacheKey = `${volKey}#${staticStateKey}`;
+
+      // 2a. Cache static Webnite proxies so moving dynamic objects never re-scan 20k+ static instances!
+      if (force || fullStaticCacheKey !== this._webniteStaticCacheKey) {
+        const nextStaticCache: LumenProxy[] = [];
+        for (const provider of this._webniteProviders) {
+          if (!provider.isEnabled()) continue;
+          if (typeof provider.hasDynamicProxyBatches === 'function') {
+            extractWebniteBatches(provider.getCoarseProxyBatches('static'), nextStaticCache);
+          } else {
+            // Legacy provider: all batches extracted live in dynamic loop below
+          }
+        }
+        this._webniteStaticCache = nextStaticCache;
+        this._webniteStaticCacheKey = fullStaticCacheKey;
+        this._lastWebniteStaticStateKey = staticStateKey;
+      }
+
+      for (let i = 0; i < this._webniteStaticCache.length; i++) {
+        dynCandidates.push(this._webniteStaticCache[i]);
+      }
+
+      // 2b. Extract only truly dynamic Webnite batches (or all batches for legacy providers)
+      for (const provider of this._webniteProviders) {
+        if (!provider.isEnabled()) continue;
+        if (typeof provider.hasDynamicProxyBatches === 'function') {
+          if (!provider.hasDynamicProxyBatches()) continue;
+          extractWebniteBatches(provider.getCoarseProxyBatches('dynamic'), dynCandidates);
+        } else {
+          extractWebniteBatches(provider.getCoarseProxyBatches(), dynCandidates);
         }
       }
     }
