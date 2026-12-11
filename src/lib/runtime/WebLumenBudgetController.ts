@@ -31,7 +31,7 @@ export const QUALITY_TIER_PARAMS: Readonly<Record<ResolvedQualityTier, QualityTi
     ssrStepGrowth: 1.21,
     worldReflSteps: 14,
     directShadowSteps: 6,
-    directContactShadowSteps: 4,
+    directContactShadowSteps: 3,
     rcUpdateInterval: 2,
   },
   medium: {
@@ -42,7 +42,7 @@ export const QUALITY_TIER_PARAMS: Readonly<Record<ResolvedQualityTier, QualityTi
     ssrStepGrowth: 1.15,
     worldReflSteps: 18,
     directShadowSteps: 8,
-    directContactShadowSteps: 6,
+    directContactShadowSteps: 4,
     rcUpdateInterval: 1,
   },
   high: {
@@ -53,7 +53,7 @@ export const QUALITY_TIER_PARAMS: Readonly<Record<ResolvedQualityTier, QualityTi
     ssrStepGrowth: 1.11,
     worldReflSteps: 24,
     directShadowSteps: 12,
-    directContactShadowSteps: 8,
+    directContactShadowSteps: 6,
     rcUpdateInterval: 1,
   },
 };
