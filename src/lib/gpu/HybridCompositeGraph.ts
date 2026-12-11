@@ -120,6 +120,9 @@ export interface HybridCompositeHandle {
     readonly uDirectShadowSteps: any;
     readonly uDirectContactShadowSteps: any;
     readonly uDirectContactShadowMaxDist: any;
+    readonly uDirectContactShadowViewMaxDist: any;
+    readonly uSunContactShadowSteps: any;
+    readonly uSunContactShadowMaxDist: any;
     readonly uFrameIndex: any;
     readonly uFogMode: any;
     readonly uFogNear: any;
@@ -253,8 +256,11 @@ export function buildHybridCompositeGraph(
     uSsrStepGrowth: uniform(1.21),
     uWorldReflSteps: uniform(18, 'uint'),
     uDirectShadowSteps: uniform(8, 'uint'),
-    uDirectContactShadowSteps: uniform(6, 'uint'),
+    uDirectContactShadowSteps: uniform(4, 'uint'),
     uDirectContactShadowMaxDist: uniform(8.5),
+    uDirectContactShadowViewMaxDist: uniform(36.0),
+    uSunContactShadowSteps: uniform(10, 'uint'),
+    uSunContactShadowMaxDist: uniform(85.0),
     uFrameIndex: uniform(0, 'uint'),
     uFogMode: uniform(0, 'uint'),
     uFogNear: uniform(260.0),
@@ -752,49 +758,57 @@ export function buildHybridCompositeGraph(
         ssAo.assign(clamp(tightAo.mul(wideAo), 0.16, 1.0));
         ssGi.assign(giAccum.div(sampleWeightSum).mul(uniforms.uScreenSpaceStrength));
 
-        // 2c. Screen-Space Sun Contact Shadows (10-step near-field depth raymarch toward sun)
+        // 2c. Screen-Space Sun Contact Shadows (near-field depth raymarch toward sun)
         //     Captures razor-crisp 2cm-1.65m grounding on pole bases, curbs, feet, bikes & window reveals!
-        //     Skipped at night (faint moonlight < 0.55) to keep street-level nocturnal frame times fast.
+        //     Skipped at night (faint moonlight < 0.55) or when uSunContactShadowSteps == 0.
         const sunNdl = dot(worldN, sky.uSunDir);
-        const wantsContact = sky.uSunIntensity
-          .greaterThan(0.55)
+        const wantsContact = uniforms.uSunContactShadowSteps
+          .greaterThan(uint(0))
+          .and(sky.uSunIntensity.greaterThan(0.55))
           .and(sunNdl.greaterThan(0.04))
-          .and(viewDistFog.lessThan(85.0));
+          .and(viewDistFog.lessThan(uniforms.uSunContactShadowMaxDist));
         If(wantsContact, () => {
           const sunDirV = normalize(uniforms.uCameraViewMatrix.mul(vec4(sky.uSunDir, float(0.0))).xyz);
           const nearBias = max(float(0.018), viewDistFog.mul(0.0012));
           const rayStartV = viewPos.add(viewN.mul(nearBias));
           const maxContactHit = float(0.0).toVar();
           const reachM = mix(float(1.65), float(1.15), smoothstep(14.0, 48.0, viewDistFog));
-          Loop(10, ({ i }) => {
-            const frac = float(i).add(0.3).add(ign.mul(0.55)).div(float(10.0));
-            const t = float(0.028).add(frac.mul(frac).mul(reachM));
-            const pView = rayStartV.add(sunDirV.mul(t));
-            // Guard against projecting rays behind the camera near plane when sun is behind camera
-            If(pView.z.lessThan(-0.15), () => {
-              const pUv = getScreenPosition(pView, uniforms.uProjMatrix);
-              const inBounds = pUv.x
-                .greaterThan(0.002)
-                .and(pUv.x.lessThan(0.998))
-                .and(pUv.y.greaterThan(0.002))
-                .and(pUv.y.lessThan(0.998));
-              If(inBounds, () => {
-                const sDepth = depthTex.sample(pUv).r;
-                If(sDepth.lessThan(0.9999), () => {
-                  const hitView = getViewPosition(pUv, sDepth, uniforms.uProjMatrixInv);
-                  const zDiff = hitView.z.sub(pView.z);
-                  const zLo = max(float(0.016), viewDistFog.mul(0.0011)).add(t.mul(0.01));
-                  const thickness = max(float(0.14), t.mul(0.54));
-                  const hitWeight = smoothstep(zLo, zLo.mul(2.5), zDiff).mul(
-                    float(1.0).sub(smoothstep(thickness.mul(0.45), thickness, zDiff))
-                  );
-                  const endFade = float(1.0).sub(smoothstep(0.62, 1.0, frac));
-                  maxContactHit.assign(max(maxContactHit, hitWeight.mul(endFade)));
+          const fSunSteps = max(float(uniforms.uSunContactShadowSteps), float(1.0));
+          Loop(
+            { start: uint(0), end: uniforms.uSunContactShadowSteps, type: 'uint', condition: '<' },
+            ({ i }: any) => {
+              const frac = float(i).add(0.3).add(ign.mul(0.55)).div(fSunSteps);
+              const t = float(0.028).add(frac.mul(frac).mul(reachM));
+              const pView = rayStartV.add(sunDirV.mul(t));
+              // Guard against projecting rays behind the camera near plane when sun is behind camera
+              If(pView.z.lessThan(-0.15), () => {
+                const pUv = getScreenPosition(pView, uniforms.uProjMatrix);
+                const inBounds = pUv.x
+                  .greaterThan(0.002)
+                  .and(pUv.x.lessThan(0.998))
+                  .and(pUv.y.greaterThan(0.002))
+                  .and(pUv.y.lessThan(0.998));
+                If(inBounds, () => {
+                  const sDepth = depthTex.sample(pUv).r;
+                  If(sDepth.lessThan(0.9999), () => {
+                    const hitView = getViewPosition(pUv, sDepth, uniforms.uProjMatrixInv);
+                    const zDiff = hitView.z.sub(pView.z);
+                    const zLo = max(float(0.016), viewDistFog.mul(0.0011)).add(t.mul(0.01));
+                    const thickness = max(float(0.14), t.mul(0.54));
+                    const hitWeight = smoothstep(zLo, zLo.mul(2.5), zDiff).mul(
+                      float(1.0).sub(smoothstep(thickness.mul(0.45), thickness, zDiff))
+                    );
+                    const endFade = float(1.0).sub(smoothstep(0.62, 1.0, frac));
+                    maxContactHit.assign(max(maxContactHit, hitWeight.mul(endFade)));
+                  });
                 });
               });
-            });
-          });
-          const distFade = float(1.0).sub(smoothstep(34.0, 85.0, viewDistFog));
+            }
+          );
+          const sunFadeStart = uniforms.uSunContactShadowMaxDist.mul(0.4);
+          const distFade = float(1.0).sub(
+            smoothstep(sunFadeStart, uniforms.uSunContactShadowMaxDist, viewDistFog)
+          );
           const grazingFade = smoothstep(0.04, 0.2, sunNdl);
           const closeBoost = mix(float(0.78), float(0.64), smoothstep(14.0, 42.0, viewDistFog));
           const shadowStrength = maxContactHit.mul(distFade).mul(grazingFade).mul(closeBoost);
@@ -1052,7 +1066,7 @@ export function buildHybridCompositeGraph(
                     useScreen
                       .and(uniforms.uDirectContactShadowSteps.greaterThan(uint(0)))
                       .and(uniforms.uDirectContactShadowMaxDist.greaterThan(0.1))
-                      .and(viewDistFog.lessThan(36.0))
+                      .and(viewDistFog.lessThan(uniforms.uDirectContactShadowViewMaxDist))
                       .and(dist.lessThan(24.0))
                       .and(rawLightPower.greaterThan(0.04)),
                     () => {
@@ -1115,7 +1129,10 @@ export function buildHybridCompositeGraph(
                             });
                           }
                         );
-                        const camFade = float(1.0).sub(smoothstep(24.0, 36.0, viewDistFog));
+                        const viewMax = uniforms.uDirectContactShadowViewMaxDist;
+                        const camFade = float(1.0).sub(
+                          smoothstep(viewMax.mul(0.66), viewMax, viewDistFog)
+                        );
                         const ssVis = float(1.0).sub(maxHit.mul(camFade).mul(0.88));
                         vis.assign(min(vis, ssVis));
                       });

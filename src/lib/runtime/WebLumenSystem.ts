@@ -83,6 +83,14 @@ export class WebLumenSystem {
   private _voxelUpdateInterval: number;
   private _directContactShadows: boolean;
   private _directContactShadowMaxDist: number;
+  private _directContactShadowViewMaxDist = 36.0;
+  private _directContactShadowStepsOverride: number | null = null;
+  private _sunContactShadowSteps = 10;
+  private _sunContactShadowMaxDist = 85.0;
+  private _ssrStepsOverride: number | null = null;
+  private _ssrStepGrowthOverride: number | null = null;
+  private _worldReflStepsOverride: number | null = null;
+  private _rcUpdateIntervalOverride: number | null = null;
   private _sunSkyState: LumenSunSkyState;
   private _temporalBlend = 0.22;
   private _hasBakedShHistory = false;
@@ -384,15 +392,75 @@ export class WebLumenSystem {
   /** Enable or disable near-field screen-space contact shadows on shadow-casting dynamic lights. */
   public setDirectContactShadows(enabled: boolean): void {
     this._directContactShadows = enabled;
-    this._composite.uniforms.uDirectContactShadowSteps.value = enabled
-      ? this.budget.params.directContactShadowSteps
-      : 0;
+    const steps = this._directContactShadowStepsOverride ?? this.budget.params.directContactShadowSteps;
+    this._composite.uniforms.uDirectContactShadowSteps.value = enabled ? steps : 0;
   }
 
   /** Set maximum world-space ray length in meters for dynamic light screen-space contact shadows. */
   public setDirectContactShadowMaxDist(meters: number): void {
     this._directContactShadowMaxDist = Math.max(0, meters);
     this._composite.uniforms.uDirectContactShadowMaxDist.value = this._directContactShadowMaxDist;
+  }
+
+  /** Configure per-light screen-space contact shadow step count, ray reach, and camera view cutoff. */
+  public setDirectContactShadowConfig(
+    steps: number | null,
+    maxRayDist?: number,
+    maxViewDist?: number
+  ): void {
+    this._directContactShadowStepsOverride = steps === null ? null : Math.max(0, Math.round(steps));
+    if (steps !== null) {
+      this._directContactShadows = steps > 0;
+    }
+    if (maxRayDist !== undefined) {
+      this._directContactShadowMaxDist = Math.max(0, maxRayDist);
+      this._composite.uniforms.uDirectContactShadowMaxDist.value = this._directContactShadowMaxDist;
+    }
+    if (maxViewDist !== undefined) {
+      this._directContactShadowViewMaxDist = Math.max(4, maxViewDist);
+      this._composite.uniforms.uDirectContactShadowViewMaxDist.value =
+        this._directContactShadowViewMaxDist;
+    }
+    const resolvedSteps =
+      this._directContactShadowStepsOverride ?? this.budget.params.directContactShadowSteps;
+    this._composite.uniforms.uDirectContactShadowSteps.value = this._directContactShadows
+      ? resolvedSteps
+      : 0;
+  }
+
+  /** Configure screen-space sun contact shadow step count (`0` = disabled) and max view distance (m). */
+  public setSunContactShadows(steps: number, maxDist = 85.0): void {
+    this._sunContactShadowSteps = Math.max(0, Math.round(steps));
+    this._sunContactShadowMaxDist = Math.max(10, maxDist);
+    this._composite.uniforms.uSunContactShadowSteps.value = this._sunContactShadowSteps;
+    this._composite.uniforms.uSunContactShadowMaxDist.value = this._sunContactShadowMaxDist;
+  }
+
+  /** Override reflection intensity and/or SSR & world-SDF step counts independently of base quality tier. */
+  public setReflectionOverrides(opts: {
+    intensity?: number;
+    ssrSteps?: number | null;
+    ssrStepGrowth?: number | null;
+    worldReflSteps?: number | null;
+  }): void {
+    if (opts.intensity !== undefined) {
+      this._composite.uniforms.uReflectionIntensity.value = Math.max(0, opts.intensity);
+    }
+    if (opts.ssrSteps !== undefined) {
+      this._ssrStepsOverride = opts.ssrSteps === null ? null : Math.max(0, Math.round(opts.ssrSteps));
+    }
+    if (opts.ssrStepGrowth !== undefined) {
+      this._ssrStepGrowthOverride = opts.ssrStepGrowth;
+    }
+    if (opts.worldReflSteps !== undefined) {
+      this._worldReflStepsOverride =
+        opts.worldReflSteps === null ? null : Math.max(0, Math.round(opts.worldReflSteps));
+    }
+  }
+
+  /** Override RC3D refresh interval (`null` = follow quality tier; `1` = every frame, `2` = every 2nd frame). */
+  public setRcUpdateIntervalOverride(interval: number | null): void {
+    this._rcUpdateIntervalOverride = interval === null ? null : Math.max(1, Math.round(interval));
   }
 
   /** Enable or disable smooth GPU Eye Adaptation (Auto-Exposure) for shaded vs sunlit views. */
@@ -568,17 +636,24 @@ export class WebLumenSystem {
     this.budget.recordFrame(typeof performance !== 'undefined' ? performance.now() : Date.now());
     const q = this.budget.params;
 
-    // Sync quality parameters to GPU uniforms
+    // Sync quality parameters to GPU uniforms (respecting any explicit per-feature overrides)
     this._rcPipeline.uMaxTraceSteps.value = q.rcMaxSteps;
     this._composite.uniforms.uSsSteps.value = q.ssSteps;
-    this._composite.uniforms.uSsrSteps.value = q.ssrSteps;
-    this._composite.uniforms.uSsrStepGrowth.value = q.ssrStepGrowth;
-    this._composite.uniforms.uWorldReflSteps.value = q.worldReflSteps;
+    this._composite.uniforms.uSsrSteps.value = this._ssrStepsOverride ?? q.ssrSteps;
+    this._composite.uniforms.uSsrStepGrowth.value = this._ssrStepGrowthOverride ?? q.ssrStepGrowth;
+    this._composite.uniforms.uWorldReflSteps.value =
+      this._worldReflStepsOverride ?? q.worldReflSteps;
     this._composite.uniforms.uDirectShadowSteps.value = q.directShadowSteps;
+    const directContactSteps =
+      this._directContactShadowStepsOverride ?? q.directContactShadowSteps;
     this._composite.uniforms.uDirectContactShadowSteps.value = this._directContactShadows
-      ? q.directContactShadowSteps
+      ? directContactSteps
       : 0;
     this._composite.uniforms.uDirectContactShadowMaxDist.value = this._directContactShadowMaxDist;
+    this._composite.uniforms.uDirectContactShadowViewMaxDist.value =
+      this._directContactShadowViewMaxDist;
+    this._composite.uniforms.uSunContactShadowSteps.value = this._sunContactShadowSteps;
+    this._composite.uniforms.uSunContactShadowMaxDist.value = this._sunContactShadowMaxDist;
     this._composite.uniforms.uFrameIndex.value = this._frameCounter;
 
     // Sync camera matrices for Tiled Lights & Hybrid Composite
@@ -632,7 +707,8 @@ export class WebLumenSystem {
     const needsVoxelUpdate = forceVoxel || dynamicVoxelDue;
 
     const wantsWorld = this._renderMode === 'hybrid' || this._renderMode === 'world-only';
-    const shouldRefreshRC = this._frameCounter % q.rcUpdateInterval === 0 || forceVoxel;
+    const rcInterval = this._rcUpdateIntervalOverride ?? q.rcUpdateInterval;
+    const shouldRefreshRC = this._frameCounter % rcInterval === 0 || forceVoxel;
 
     // Prepare race-free previous-grid uniforms & snapshot before lighting/baking RC3D
     if (wantsWorld && shouldRefreshRC) {
